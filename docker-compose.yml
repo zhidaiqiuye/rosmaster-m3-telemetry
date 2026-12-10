@@ -1,0 +1,23 @@
+name: car-telemetry
+
+services:
+  backend:
+    build: ./backend
+    container_name: car-backend
+    restart: unless-stopped
+    environment:
+      - UDP_PORT=9000
+      - PUSH_HZ=20
+    ports:
+      - "9000:9000/udp"   # 接收小车数据（小车发往 192.168.8.200:9000）
+    expose:
+      - "8000"
+
+  frontend:
+    build: ./frontend
+    container_name: car-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"         # 浏览器访问 http://localhost:8080

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ROSMASTER-M3 实时监控</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>ROSMASTER-M3 实时监控</h1>
+  <div class="conn">
+    <span id="connDot" class="dot off"></span>
+    <span id="connText">未连接</span>
+    <span class="sep">|</span>
+    <span>来源 <b id="srcText">-</b></span>
+    <span class="sep">|</span>
+    <span>频率 <b id="hzText">0</b> Hz</span>
+  </div>
+</header>
+
+<main>
+  <section class="map-wrap">
+    <canvas id="map"></canvas>
+    <div class="map-tools">
+      <label><input type="checkbox" id="follow" checked> 跟随小车</label>
+      <button id="btnCenter">回到原点</button>
+      <button id="btnClear">清除轨迹</button>
+      <span id="scaleText"></span>
+    </div>
+    <div class="map-hint">滚轮缩放，拖动平移。坐标系为里程计 odom 坐标（单位 m），开机位置为原点。</div>
+  </section>
+
+  <aside class="panel">
+    <h2>位姿</h2>
+    <table class="kv">
+      <tr><th>X</th><td id="v_x">-</td><td class="u">m</td></tr>
+      <tr><th>Y</th><td id="v_y">-</td><td class="u">m</td></tr>
+      <tr><th>航向角</th><td id="v_yaw">-</td><td class="u">°</td></tr>
+      <tr><th>行驶里程</th><td id="v_dist">-</td><td class="u">m</td></tr>
+    </table>
+
+    <h2>速度</h2>
+    <table class="kv">
+      <tr><th>前进 vx</th><td id="v_vx">-</td><td class="u">m/s</td></tr>
+      <tr><th>横移 vy</th><td id="v_vy">-</td><td class="u">m/s</td></tr>
+      <tr><th>合速度</th><td id="v_v">-</td><td class="u">m/s</td></tr>
+      <tr><th>角速度 wz</th><td id="v_wz">-</td><td class="u">rad/s</td></tr>
+    </table>
+    <div class="spark-title"><i style="background:#3b82f6"></i>前进速度 vx (m/s)</div>
+    <canvas class="spark" id="sp_vx" height="56"></canvas>
+    <div class="spark-title"><i style="background:#10b981"></i>横移速度 vy (m/s)</div>
+    <canvas class="spark" id="sp_vy" height="56"></canvas>
+    <div class="spark-title"><i style="background:#f59e0b"></i>角速度 wz (rad/s)</div>
+    <canvas class="spark" id="sp_wz" height="56"></canvas>
+
+    <h2>IMU</h2>
+    <table class="kv imu">
+      <tr><th></th><th>X</th><th>Y</th><th>Z</th></tr>
+      <tr><th>加速度 m/s²</th><td id="v_ax">-</td><td id="v_ay">-</td><td id="v_az">-</td></tr>
+      <tr><th>角速度 rad/s</th><td id="v_gx">-</td><td id="v_gy">-</td><td id="v_gz">-</td></tr>
+    </table>
+
+    <h2>电池</h2>
+    <div class="battery">
+      <div class="bar"><div id="batBar"></div></div>
+      <b id="v_bat">-</b> V
+    </div>
+    <canvas class="spark" id="sp_bat" height="60"></canvas>
+
+    <h2>速度指令 /cmd_vel</h2>
+    <table class="kv">
+      <tr><th>vx / vy / wz</th><td id="v_cmd" colspan="2">-</td></tr>
+    </table>
+
+    <div class="meta">序号 <span id="v_seq">-</span> · 小车 IP <span id="v_ip">-</span> · 延迟 <span id="v_lat">-</span></div>
+  </aside>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
