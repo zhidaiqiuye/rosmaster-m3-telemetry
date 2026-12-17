@@ -14,11 +14,14 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from .adapters import MockCarAdapter
 from .fleet import DEFAULT_FLEET_FILE, FleetManager
 from .models import (
     ClientControlMessage,
     ConnectionConfig,
     FleetSettings,
+    MockObstacleRequest,
+    NavGoalRequest,
     RobotConfig,
     RobotCreateRequest,
     SyncMissionRequest,
@@ -314,6 +317,50 @@ def create_app(
         if session.adapter is not None:
             await session.adapter.set_camera_enabled(enabled)
         return {"ok": True, "enabled": enabled}
+
+    @app.post("/api/fleet/robots/{robot_id}/navigate")
+    async def start_robot_navigation(robot_id: str, req: NavGoalRequest) -> dict[str, Any]:
+        session = runtime.fleet.get(robot_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="未找到指定小车")
+        ok, message = await session.start_navigation(req)
+        if not ok:
+            raise HTTPException(status_code=409, detail=message)
+        await runtime.broadcast_control(robot_id=robot_id, notice=message)
+        return {"ok": True, "message": message, "navigation": session.navigator.snapshot()}
+
+    @app.post("/api/fleet/robots/{robot_id}/navigate/cancel")
+    async def cancel_robot_navigation(robot_id: str) -> dict[str, Any]:
+        session = runtime.fleet.get(robot_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="未找到指定小车")
+        await session.cancel_navigation("用户已取消自主导航")
+        await runtime.broadcast_control(
+            robot_id=robot_id, notice=f"已取消 {session.config.name} 的自主导航"
+        )
+        return {"ok": True, "navigation": session.navigator.snapshot()}
+
+    @app.post("/api/fleet/robots/{robot_id}/mock-obstacles")
+    async def add_mock_obstacle(robot_id: str, req: MockObstacleRequest) -> dict[str, Any]:
+        session = runtime.fleet.get(robot_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="未找到指定小车")
+        if not isinstance(session.adapter, MockCarAdapter):
+            raise HTTPException(status_code=400, detail="仅 Mock 模拟模式支持添加虚拟障碍物")
+        obs = session.adapter.add_obstacle(req.x, req.y, req.radius)
+        await runtime.broadcast_control(robot_id=robot_id)
+        return {"ok": True, "obstacle": obs, "obstacles": session.adapter.list_obstacles()}
+
+    @app.delete("/api/fleet/robots/{robot_id}/mock-obstacles")
+    async def clear_mock_obstacles(robot_id: str) -> dict[str, Any]:
+        session = runtime.fleet.get(robot_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="未找到指定小车")
+        if not isinstance(session.adapter, MockCarAdapter):
+            raise HTTPException(status_code=400, detail="仅 Mock 模拟模式支持清空虚拟障碍物")
+        session.adapter.clear_obstacles()
+        await runtime.broadcast_control(robot_id=robot_id)
+        return {"ok": True, "obstacles": []}
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:

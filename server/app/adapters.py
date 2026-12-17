@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import logging
 import math
@@ -13,8 +15,111 @@ from typing import Any, Optional
 
 import websockets
 
+try:
+    from PIL import Image as PilImage
+except Exception:  # pragma: no cover
+    PilImage = None  # type: ignore[assignment]
+
 from .models import ConnectionConfig
+from .navigator import downsample_laser_ranges
 from .state import TelemetryStore, wrap_angle, yaw_from_quaternion
+
+MOCK_ROBOT_RADIUS_M = 0.20
+MOCK_LIDAR_SECTORS = 72
+MOCK_LIDAR_MAX_RANGE_M = 8.0
+
+
+def _pick_best_camera_topic(topics: list[str], types: list[str]) -> Optional[tuple[str, str]]:
+    """优先挑选彩色 CompressedImage；若车端无压缩流（如奥比中光 DaBai），降级挑选彩色 raw Image。"""
+    def _score_name(name: str) -> int:
+        low = name.lower()
+        score = 0
+        if "color" in low or "rgb" in low:
+            score += 20
+        if "image_raw" in low:
+            score += 5
+        if "depth" in low or "/ir/" in low or "infra" in low:
+            score -= 50
+        return score
+
+    compressed = [
+        (name, mtype)
+        for name, mtype in zip(topics, types)
+        if mtype == "sensor_msgs/msg/CompressedImage"
+    ]
+    if compressed:
+        compressed.sort(key=lambda item: _score_name(item[0]), reverse=True)
+        return compressed[0]
+
+    raw_imgs = [
+        (name, mtype)
+        for name, mtype in zip(topics, types)
+        if mtype == "sensor_msgs/msg/Image"
+        and "depth" not in name.lower()
+        and "/ir/" not in name.lower()
+        and "infra" not in name.lower()
+    ]
+    if raw_imgs:
+        raw_imgs.sort(key=lambda item: _score_name(item[0]), reverse=True)
+        return raw_imgs[0]
+    return None
+
+
+def _encode_raw_ros_image_to_jpeg_b64(msg: dict[str, Any]) -> Optional[str]:
+    """将 rosbridge 发来的 sensor_msgs/msg/Image (rgb8/bgr8/mono8) 转为 JPEG base64。"""
+    if PilImage is None:
+        return None
+    width = int(msg.get("width") or 0)
+    height = int(msg.get("height") or 0)
+    encoding = str(msg.get("encoding") or "").lower()
+    raw_data = msg.get("data")
+    if width <= 0 or height <= 0 or not raw_data:
+        return None
+    try:
+        if isinstance(raw_data, str):
+            buf = base64.b64decode(raw_data)
+        elif isinstance(raw_data, list):
+            buf = bytes(raw_data)
+        else:
+            return None
+
+        if encoding == "rgb8":
+            img = PilImage.frombytes("RGB", (width, height), buf)
+        elif encoding == "bgr8":
+            img = PilImage.frombytes("RGB", (width, height), buf, "raw", "BGR")
+        elif encoding == "rgba8":
+            img = PilImage.frombytes("RGBA", (width, height), buf).convert("RGB")
+        elif encoding == "bgra8":
+            img = PilImage.frombytes("RGBA", (width, height), buf, "raw", "BGRA").convert("RGB")
+        elif encoding in ("mono8", "8uc1"):
+            img = PilImage.frombytes("L", (width, height), buf)
+        else:
+            return None
+
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=68)
+        return base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _ray_circle_hit(ox: float, oy: float, dx: float, dy: float, cx: float, cy: float, r: float) -> Optional[float]:
+    """2D 射线 (ox,oy)+t*(dx,dy) 与圆 (cx,cy,r) 的最近正交点距离 t。"""
+    fx = ox - cx
+    fy = oy - cy
+    b = 2.0 * (fx * dx + fy * dy)
+    c = fx * fx + fy * fy - r * r
+    disc = b * b - 4.0 * c
+    if disc < 0.0:
+        return None
+    root = math.sqrt(disc)
+    t1 = (-b - root) * 0.5
+    if t1 >= 0.05:
+        return t1
+    t2 = (-b + root) * 0.5
+    if t2 >= 0.05:
+        return t2
+    return None
 
 log = logging.getLogger("m3-server.adapters")
 
@@ -50,6 +155,14 @@ class BaseAdapter(ABC):
             if idx + 1 < count:
                 await asyncio.sleep(interval_sec)
 
+    async def send_nav2_goal(
+        self, x: float, y: float, yaw_rad: float, frame_id: str = "map"
+    ) -> None:
+        return None
+
+    async def cancel_nav2_goal(self) -> None:
+        await self.send_stop_burst()
+
     def info(self) -> dict[str, Any]:
         return {
             "upstreamSource": self.config.upstreamSource,
@@ -81,6 +194,62 @@ class MockCarAdapter(BaseAdapter):
         self.target_wz = 0.0
         self.battery_v = 11.85
         self._bat_accum = 0.0
+        self._obs_seq = 2
+        self.obstacles: list[dict[str, Any]] = [
+            {"id": "obs-1", "x": 1.4, "y": 0.0, "radius": 0.28},
+            {"id": "obs-2", "x": 2.4, "y": 0.65, "radius": 0.26},
+        ]
+
+    def list_obstacles(self) -> list[dict[str, Any]]:
+        return [dict(o) for o in self.obstacles]
+
+    def add_obstacle(self, x: float, y: float, radius: float = 0.28) -> dict[str, Any]:
+        self._obs_seq += 1
+        obs = {
+            "id": f"obs-{self._obs_seq}",
+            "x": round(float(x), 3),
+            "y": round(float(y), 3),
+            "radius": round(float(radius), 3),
+        }
+        self.obstacles.append(obs)
+        self._emit_lidar()
+        return dict(obs)
+
+    def clear_obstacles(self) -> None:
+        self.obstacles.clear()
+        self._emit_lidar()
+
+    def _emit_lidar(self) -> None:
+        step = (2.0 * math.pi) / MOCK_LIDAR_SECTORS
+        sectors: list[Optional[float]] = [None] * MOCK_LIDAR_SECTORS
+        min_range: Optional[float] = None
+        for idx in range(MOCK_LIDAR_SECTORS):
+            rel_ang = -math.pi + (idx + 0.5) * step
+            world_ang = self.yaw + rel_ang
+            dx = math.cos(world_ang)
+            dy = math.sin(world_ang)
+            best: Optional[float] = None
+            for obs in self.obstacles:
+                hit = _ray_circle_hit(
+                    self.x, self.y, dx, dy, obs["x"], obs["y"], obs["radius"]
+                )
+                if hit is not None and hit <= MOCK_LIDAR_MAX_RANGE_M:
+                    if best is None or hit < best:
+                        best = hit
+            if best is not None:
+                noisy = max(0.06, best + random.gauss(0.0, 0.004))
+                sectors[idx] = round(noisy, 3)
+                if min_range is None or noisy < min_range:
+                    min_range = noisy
+        self.store.update_lidar(
+            sectors=sectors,
+            angle_min=-math.pi,
+            angle_step=step,
+            range_max=MOCK_LIDAR_MAX_RANGE_M,
+            min_range=round(min_range, 3) if min_range is not None else None,
+            topic_name="/scan (mock)",
+            sender="mock-m3",
+        )
 
     def step(self, dt: float) -> None:
         """执行单步麦轮运动学积分并写入 TelemetryStore（供循环与单元测试调用）。"""
@@ -98,8 +267,21 @@ class MockCarAdapter(BaseAdapter):
 
         self.yaw = wrap_angle(self.yaw + self.wz * dt)
         c, s = math.cos(self.yaw), math.sin(self.yaw)
-        self.x += (self.vx * c - self.vy * s) * dt
-        self.y += (self.vx * s + self.vy * c) * dt
+        next_x = self.x + (self.vx * c - self.vy * s) * dt
+        next_y = self.y + (self.vx * s + self.vy * c) * dt
+
+        # 简单刚体碰撞约束，防止 Mock 小车穿透虚拟障碍物
+        collided = False
+        for obs in self.obstacles:
+            if math.hypot(next_x - obs["x"], next_y - obs["y"]) < (obs["radius"] + MOCK_ROBOT_RADIUS_M):
+                collided = True
+                break
+        if collided:
+            self.vx = 0.0
+            self.vy = 0.0
+        else:
+            self.x = next_x
+            self.y = next_y
 
         self.store.update_odom(
             x=self.x,
@@ -112,6 +294,7 @@ class MockCarAdapter(BaseAdapter):
             topic_name="/odom (mock)",
             sender="mock-m3",
         )
+        self._emit_lidar()
         self.store.update_imu(
             ax=round(random.gauss(0.0, 0.02), 4),
             ay=round(random.gauss(0.0, 0.02), 4),
@@ -160,6 +343,32 @@ class MockCarAdapter(BaseAdapter):
         self.target_vy = float(vy)
         self.target_wz = float(wz)
         self.store.update_cmd_echo(self.target_vx, self.target_vy, self.target_wz)
+
+    async def send_nav2_goal(
+        self, x: float, y: float, yaw_rad: float, frame_id: str = "map"
+    ) -> None:
+        # Mock 模式模拟 Nav2 生成一条平滑预览路径（直线插值并在遇到路障时自动绕偏）
+        pts: list[list[float]] = []
+        steps = 24
+        for i in range(steps + 1):
+            t = i / steps
+            px = self.x + (x - self.x) * t
+            py = self.y + (y - self.y) * t
+            for obs in self.obstacles:
+                dx = px - obs["x"]
+                dy = py - obs["y"]
+                d = math.hypot(dx, dy)
+                min_r = obs["radius"] + 0.45
+                if d < min_r:
+                    nx, ny = (0.0, 1.0) if d < 1e-3 else (dx / d, dy / d)
+                    px = obs["x"] + nx * min_r
+                    py = obs["y"] + ny * min_r
+            pts.append([round(px, 3), round(py, 3)])
+        self.store.update_plan(pts, topic_name="/plan (mock-nav2)", sender="mock-m3")
+
+    async def cancel_nav2_goal(self) -> None:
+        self.store.clear_plan()
+        await self.send_stop_burst()
 
 
 class _UdpProtocol(asyncio.DatagramProtocol):
@@ -233,6 +442,22 @@ class UdpBridgeAdapter(BaseAdapter):
                 float(cmd.get("wz", 0.0)),
             )
 
+        lidar = pkt.get("lidar")
+        if isinstance(lidar, dict) and isinstance(lidar.get("sectors"), list):
+            self.store.update_lidar(
+                sectors=lidar["sectors"],
+                angle_min=float(lidar.get("angle_min", -math.pi)),
+                angle_step=float(lidar.get("angle_step", (2.0 * math.pi) / max(1, len(lidar["sectors"])))),
+                range_max=float(lidar.get("range_max", 12.0)),
+                min_range=lidar.get("min_range"),
+                topic_name="/scan",
+                sender=sender_ip,
+            )
+
+        plan = pkt.get("plan")
+        if isinstance(plan, list):
+            self.store.update_plan(plan, topic_name="/plan", sender=sender_ip)
+
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self.store.set_topic_availability("camera", False, error="UDP 桥接模式不转发相机图像")
@@ -274,6 +499,41 @@ class UdpBridgeAdapter(BaseAdapter):
         except OSError as exc:
             self.last_error = f"UDP 下发失败: {exc}"
 
+    async def send_nav2_goal(
+        self, x: float, y: float, yaw_rad: float, frame_id: str = "map"
+    ) -> None:
+        if self._send_sock is None:
+            return
+        target_ip = self._last_sender_ip or self.config.carHost
+        if not target_ip:
+            return
+        payload = json.dumps(
+            {
+                "type": "nav2_goal",
+                "x": float(x),
+                "y": float(y),
+                "yaw": float(yaw_rad),
+                "frame_id": frame_id,
+                "t": time.time(),
+            }
+        ).encode("utf-8")
+        try:
+            self._send_sock.sendto(payload, (target_ip, self._last_cmd_port))
+        except OSError as exc:
+            self.last_error = f"UDP 下发 Nav2 目标失败: {exc}"
+
+    async def cancel_nav2_goal(self) -> None:
+        self.store.clear_plan()
+        if self._send_sock is not None:
+            target_ip = self._last_sender_ip or self.config.carHost
+            if target_ip:
+                payload = json.dumps({"type": "nav2_cancel", "t": time.time()}).encode("utf-8")
+                try:
+                    self._send_sock.sendto(payload, (target_ip, self._last_cmd_port))
+                except OSError as exc:
+                    self.last_error = f"UDP 取消 Nav2 目标失败: {exc}"
+        await self.send_stop_burst()
+
 
 class RosbridgeUpstreamAdapter(BaseAdapter):
     """上游代理连接到车端标准 rosbridge_server WebSocket（零车端脚本改动）。"""
@@ -285,8 +545,10 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
         self._advertised_cmd = False
+        self._advertised_goal = False
         self._last_ekf_odom = 0.0
         self._camera_topic = "/camera/rgb/image_raw/compressed"
+        self._camera_msg_type = "sensor_msgs/msg/CompressedImage"
         self._camera_enabled = False
         self._camera_subscribed = False
         self._probe_task: Optional[asyncio.Task[None]] = None
@@ -327,17 +589,30 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         self._camera_enabled = bool(enabled)
         if not self.connected or self._ws is None:
             return
-        if self._camera_enabled and not self._camera_subscribed:
-            await self._send_json(
-                {
-                    "op": "subscribe",
-                    "topic": self._camera_topic,
-                    "type": "sensor_msgs/msg/CompressedImage",
-                    "throttle_rate": 150,
-                    "queue_length": 1,
-                }
-            )
-            self._camera_subscribed = True
+        if self._camera_enabled:
+            # 每次打开相机时若尚未发现可用话题，自动重查一次车端话题列表
+            cam_topic_state = self.store.topics.get("camera")
+            if cam_topic_state is None or cam_topic_state.available is not True:
+                await self._send_json(
+                    {
+                        "op": "call_service",
+                        "id": "discover_topics",
+                        "service": "/rosapi/topics",
+                        "args": {},
+                    }
+                )
+            if not self._camera_subscribed:
+                throttle = 250 if self._camera_msg_type == "sensor_msgs/msg/Image" else 150
+                await self._send_json(
+                    {
+                        "op": "subscribe",
+                        "topic": self._camera_topic,
+                        "type": self._camera_msg_type,
+                        "throttle_rate": throttle,
+                        "queue_length": 1,
+                    }
+                )
+                self._camera_subscribed = True
         elif not self._camera_enabled and self._camera_subscribed:
             await self._send_json({"op": "unsubscribe", "topic": self._camera_topic})
             self._camera_subscribed = False
@@ -356,6 +631,8 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             ("/battery", "std_msgs/msg/Float32", 1000, 1),
             ("/odom", "nav_msgs/msg/Odometry", 50, 1),
             ("/odom_raw", "nav_msgs/msg/Odometry", 50, 1),
+            ("/scan", "sensor_msgs/msg/LaserScan", 100, 1),
+            ("/plan", "nav_msgs/msg/Path", 200, 1),
         ]
         for topic, msg_type, throttle_rate, queue_length in subs:
             await self._send_json(
@@ -452,15 +729,59 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 gz=float(gyr.get("z", 0.0)),
                 sender=sender,
             )
-        elif topic == self._camera_topic:
-            data = msg.get("data")
-            if isinstance(data, str) and data:
-                self.store.update_camera(
-                    data_b64=data,
-                    fmt=str(msg.get("format") or "jpeg"),
-                    topic_name=topic,
+        elif topic == "/scan":
+            ranges = msg.get("ranges")
+            if isinstance(ranges, list) and ranges:
+                sectors, min_range, r_max = downsample_laser_ranges(
+                    ranges=ranges,
+                    angle_min=float(msg.get("angle_min", -math.pi)),
+                    angle_increment=float(msg.get("angle_increment", (2.0 * math.pi) / max(1, len(ranges)))),
+                    range_min=float(msg.get("range_min", 0.05)),
+                    range_max=float(msg.get("range_max", 12.0)),
+                )
+                self.store.update_lidar(
+                    sectors=sectors,
+                    angle_min=-math.pi,
+                    angle_step=(2.0 * math.pi) / len(sectors),
+                    range_max=r_max,
+                    min_range=min_range,
+                    topic_name="/scan",
                     sender=sender,
                 )
+        elif topic == "/plan":
+            poses = msg.get("poses")
+            if isinstance(poses, list):
+                n = len(poses)
+                if n <= 60:
+                    indices = range(n)
+                else:
+                    step = (n - 1) / 59.0
+                    indices = [int(round(i * step)) for i in range(60)]
+                pts = []
+                for idx in indices:
+                    pos = ((poses[idx] or {}).get("pose") or {}).get("position") or {}
+                    if "x" in pos and "y" in pos:
+                        pts.append([float(pos["x"]), float(pos["y"])])
+                self.store.update_plan(pts, topic_name="/plan", sender=sender)
+        elif topic == self._camera_topic:
+            if self._camera_msg_type == "sensor_msgs/msg/Image":
+                jpeg_b64 = _encode_raw_ros_image_to_jpeg_b64(msg)
+                if jpeg_b64:
+                    self.store.update_camera(
+                        data_b64=jpeg_b64,
+                        fmt="jpeg",
+                        topic_name=topic,
+                        sender=sender,
+                    )
+            else:
+                data = msg.get("data")
+                if isinstance(data, str) and data:
+                    self.store.update_camera(
+                        data_b64=data,
+                        fmt=str(msg.get("format") or "jpeg"),
+                        topic_name=topic,
+                        sender=sender,
+                    )
 
     async def _handle_service_response(self, pkt: dict[str, Any]) -> None:
         if not pkt.get("result"):
@@ -491,21 +812,21 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             "imu", "/imu/data_raw" in topic_set, error=None if "/imu/data_raw" in topic_set else "车端无此话题"
         )
 
-        cam_candidates = [
-            name for name, mtype in zip(topics, types) if mtype == "sensor_msgs/msg/CompressedImage"
-        ]
-        if cam_candidates:
-            picked = cam_candidates[0]
-            if picked != self._camera_topic:
+        picked_cam: Optional[tuple[str, str]] = _pick_best_camera_topic(topics, types)
+        if picked_cam is not None:
+            picked_topic, picked_type = picked_cam
+            changed = picked_topic != self._camera_topic or picked_type != self._camera_msg_type
+            if changed:
                 if self._camera_subscribed:
                     await self._send_json({"op": "unsubscribe", "topic": self._camera_topic})
                     self._camera_subscribed = False
-                self._camera_topic = picked
+                self._camera_topic = picked_topic
+                self._camera_msg_type = picked_type
                 if self._camera_enabled:
                     await self.set_camera_enabled(True)
-            self.store.set_topic_availability("camera", True, name=picked, error=None)
+            self.store.set_topic_availability("camera", True, name=picked_topic, error=None)
         else:
-            self.store.set_topic_availability("camera", False, error="车端未发现压缩图像话题")
+            self.store.set_topic_availability("camera", False, error="车端未发现彩色图像话题")
 
     async def _run_loop(self) -> None:
         attempt = 0
@@ -526,6 +847,7 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                             pass
                     self._ws = ws
                     self._advertised_cmd = False
+                    self._advertised_goal = False
                     self.connected = True
                     self.last_error = None
                     attempt = 0
@@ -550,6 +872,7 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 self.connected = False
                 self._ws = None
                 self._advertised_cmd = False
+                self._advertised_goal = False
                 self._camera_subscribed = False
                 if self._probe_task is not None:
                     self._probe_task.cancel()
@@ -587,6 +910,63 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             self.store.update_cmd_echo(float(vx), float(vy), float(wz))
         except Exception as exc:
             self.last_error = f"下发 /cmd_vel 异常: {exc}"
+
+    async def send_nav2_goal(
+        self, x: float, y: float, yaw_rad: float, frame_id: str = "map"
+    ) -> None:
+        if not self.connected or self._ws is None:
+            return
+        try:
+            if not self._advertised_goal:
+                await self._send_json(
+                    {
+                        "op": "advertise",
+                        "topic": "/goal_pose",
+                        "type": "geometry_msgs/msg/PoseStamped",
+                    }
+                )
+                self._advertised_goal = True
+            half = float(yaw_rad) * 0.5
+            await self._send_json(
+                {
+                    "op": "publish",
+                    "topic": "/goal_pose",
+                    "msg": {
+                        "header": {
+                            # 使用 0 时间戳让车端 Nav2 自动取最新 TF，避免电脑与小车时钟差导致丢包
+                            "stamp": {"sec": 0, "nanosec": 0},
+                            "frame_id": frame_id or "map",
+                        },
+                        "pose": {
+                            "position": {"x": float(x), "y": float(y), "z": 0.0},
+                            "orientation": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": math.sin(half),
+                                "w": math.cos(half),
+                            },
+                        },
+                    },
+                }
+            )
+        except Exception as exc:
+            self.last_error = f"下发 /goal_pose 异常: {exc}"
+
+    async def cancel_nav2_goal(self) -> None:
+        self.store.clear_plan()
+        if self.connected and self._ws is not None:
+            try:
+                await self._send_json(
+                    {
+                        "op": "call_service",
+                        "id": f"cancel_nav2_{int(time.time() * 1000)}",
+                        "service": "/navigate_to_pose/_action/cancel_goal",
+                        "args": {},
+                    }
+                )
+            except Exception as exc:
+                self.last_error = f"取消 Nav2 任务异常: {exc}"
+        await self.send_stop_burst()
 
 
 class UpstreamManager:

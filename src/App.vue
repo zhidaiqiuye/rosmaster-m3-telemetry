@@ -11,9 +11,17 @@ import BatteryPanel from '@/components/BatteryPanel.vue'
 import PosePanel from '@/components/PosePanel.vue'
 import TopicTable from '@/components/TopicTable.vue'
 import TeleopPanel from '@/components/TeleopPanel.vue'
+import NavigationPanel from '@/components/NavigationPanel.vue'
 import { useRosBridge } from '@/composables/useRosBridge'
 import { useTeleop, type TeleopDirection } from '@/composables/useTeleop'
-import { TOPICS, type ControlScope, type RobotConfig, type SyncMissionRequest, type TeleopGearKey } from '@/config/topics'
+import {
+  TOPICS,
+  type ControlScope,
+  type NavGoalRequest,
+  type RobotConfig,
+  type SyncMissionRequest,
+  type TeleopGearKey
+} from '@/config/topics'
 
 const bridge = useRosBridge()
 const {
@@ -39,6 +47,8 @@ const {
   now,
   battery,
   odom,
+  lidar,
+  activeNavigation,
   distance,
   camera,
   speedHistory,
@@ -57,6 +67,10 @@ const {
   releaseTeleop,
   startSyncMission,
   stopSyncMission,
+  startNavigation,
+  cancelNavigation,
+  addMockObstacle,
+  clearMockObstacles,
   setActiveCameraEnabled,
   addRobot,
   updateRobot,
@@ -70,8 +84,11 @@ const mapExpanded = ref(false)
 const cameraOpen = ref(false)
 const topicsDrawerOpen = ref(false)
 const fleetDrawerOpen = ref(false)
+const draftGoal = ref<{ x: number; y: number } | null>(null)
 
-const lockedByOther = computed(() => targetLockedByOther.value || mission.active)
+const lockedByOther = computed(
+  () => targetLockedByOther.value || mission.active || activeNavigation.value.active
+)
 
 const teleop = useTeleop({
   connected: () => isConnected.value && targetRobotIds.value.length > 0,
@@ -170,6 +187,69 @@ async function onStopMission(): Promise<void> {
   }
 }
 
+function worldToActiveRobotLocal(wx: number, wy: number): { x: number; y: number } {
+  const cfg = activeRobot.value?.config
+  if (!cfg || (cfg.offsetX === 0 && cfg.offsetY === 0 && cfg.offsetYawDeg === 0)) {
+    return { x: wx, y: wy }
+  }
+  const dx = wx - cfg.offsetX
+  const dy = wy - cfg.offsetY
+  const rad = (-cfg.offsetYawDeg * Math.PI) / 180
+  const c = Math.cos(rad)
+  const s = Math.sin(rad)
+  return {
+    x: Number((dx * c - dy * s).toFixed(2)),
+    y: Number((dx * s + dy * c).toFixed(2))
+  }
+}
+
+function onPickGoal(wx: number, wy: number): void {
+  draftGoal.value = worldToActiveRobotLocal(wx, wy)
+  ElMessage.info(`已拾取目标点 (${draftGoal.value.x.toFixed(2)}, ${draftGoal.value.y.toFixed(2)})`)
+}
+
+async function onStartNav(req: NavGoalRequest): Promise<void> {
+  if (teleop.state.armed) {
+    teleop.forceDisarm()
+    releaseTeleop()
+  }
+  try {
+    const msg = await startNavigation(req)
+    draftGoal.value = { x: req.x, y: req.y }
+    ElMessage.success(msg)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '启动自主导航失败')
+  }
+}
+
+async function onCancelNav(): Promise<void> {
+  try {
+    await cancelNavigation()
+    ElMessage.warning('已取消自主导航')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '取消导航失败')
+  }
+}
+
+async function onAddObstacle(wx: number, wy: number): Promise<void> {
+  const local = worldToActiveRobotLocal(wx, wy)
+  try {
+    await addMockObstacle(local.x, local.y)
+    ElMessage.success(`已放置模拟障碍物 (${local.x.toFixed(2)}, ${local.y.toFixed(2)})`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '添加模拟障碍物失败')
+  }
+}
+
+async function onClearObstacles(): Promise<void> {
+  try {
+    await clearMockObstacles()
+    ElMessage.info('已清空当前小车模拟障碍物')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '清空障碍物失败')
+  }
+}
+
 function onGear(key: string): void {
   teleop.setGear(key as TeleopGearKey)
 }
@@ -262,8 +342,12 @@ onMounted(() => start())
             :robots="mapRobots"
             :connected="isConnected"
             :expanded="mapExpanded"
+            :draft-goal="draftGoal"
             @clear-trail="onClearTrail"
             @toggle-expand="mapExpanded = !mapExpanded"
+            @pick-goal="onPickGoal"
+            @add-obstacle="onAddObstacle"
+            @clear-obstacles="onClearObstacles"
           >
             <template #overlay>
               <CameraPanel
@@ -288,6 +372,18 @@ onMounted(() => start())
       </section>
 
       <aside class="workspace__side">
+        <NavigationPanel
+          :robot-name="activeRobot?.config.name ?? ''"
+          :robot-color="activeRobot?.config.color ?? '#4CC2D6'"
+          :connected="isConnected"
+          :navigation="activeNavigation"
+          :lidar="lidar"
+          :draft-goal="draftGoal"
+          @start="onStartNav"
+          @cancel="onCancelNav"
+          @update-draft="(g) => (draftGoal = g)"
+        />
+
         <TeleopPanel
           :state="teleop.state"
           :target-name="targetSummaryName"

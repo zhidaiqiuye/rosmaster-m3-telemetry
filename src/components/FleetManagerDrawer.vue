@@ -33,6 +33,7 @@ const form = reactive<Omit<RobotConfig, 'id'>>({
   offsetX: 0,
   offsetY: 0,
   offsetYawDeg: 0,
+  lidarYawOffsetDeg: 0,
   speedScale: 1.0,
   enabled: true
 })
@@ -57,6 +58,7 @@ function prepareAdd(): void {
   form.offsetX = 0
   form.offsetY = Number(((idx - 1) * 0.6).toFixed(2))
   form.offsetYawDeg = 0
+  form.lidarYawOffsetDeg = 0
   form.speedScale = 1.0
   form.enabled = true
 }
@@ -74,6 +76,7 @@ function startEdit(robot: RobotRuntimeState): void {
     offsetX: robot.config.offsetX,
     offsetY: robot.config.offsetY,
     offsetYawDeg: robot.config.offsetYawDeg,
+    lidarYawOffsetDeg: robot.config.lidarYawOffsetDeg ?? 0,
     speedScale: robot.config.speedScale ?? 1.0,
     enabled: robot.config.enabled
   })
@@ -97,6 +100,7 @@ async function submitForm(): Promise<void> {
       offsetX: Number(form.offsetX) || 0,
       offsetY: Number(form.offsetY) || 0,
       offsetYawDeg: Number(form.offsetYawDeg) || 0,
+      lidarYawOffsetDeg: Math.max(-180, Math.min(180, Number(form.lidarYawOffsetDeg) || 0)),
       speedScale: Math.max(0.5, Math.min(1.5, Number(form.speedScale) || 1.0)),
       enabled: Boolean(form.enabled)
     }
@@ -258,6 +262,17 @@ function saveOrigin(): void {
             <label class="field">
               <span>初始朝向偏置 (°)</span>
               <input v-model.number="form.offsetYawDeg" type="number" step="5" class="input" />
+            </label>
+            <label class="field">
+              <span>雷达安装偏角 (°)</span>
+              <input
+                v-model.number="form.lidarYawOffsetDeg"
+                type="number"
+                step="15"
+                min="-180"
+                max="180"
+                class="input"
+              />
             </label>
             <label class="field">
               <span>速度微调系数 (0.5~1.5)</span>

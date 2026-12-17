@@ -21,6 +21,10 @@ import {
   type ConnectionProfile,
   type ControlScope,
   type FleetSettings,
+  type LidarScanData,
+  type MockObstacle,
+  type NavGoalRequest,
+  type NavigationState,
   type PoseSource,
   type RobotConfig,
   type SyncMissionRequest,
@@ -42,6 +46,8 @@ export interface RobotRuntimeState {
   config: RobotConfig
   status: RobotStatusPayload
   odom: GatewayTelemetryData['odom']
+  lidar: LidarScanData
+  plan: TrailPoint[]
   distance: number
   battery: GatewayTelemetryData['battery']
   camera: GatewayTelemetryData['camera']
@@ -56,6 +62,7 @@ export interface MapRobotView {
   color: string
   isActive: boolean
   online: boolean
+  upstreamSource: string
   source: PoseSource
   x: number | null
   y: number | null
@@ -64,6 +71,11 @@ export interface MapRobotView {
   vy: number | null
   distance: number
   trail: TrailPoint[]
+  plan: TrailPoint[]
+  lidar: LidarScanData
+  lidarYawOffsetDeg: number
+  navigation: NavigationState
+  mockObstacles: MockObstacle[]
 }
 
 const DEFAULT_CONTROL: ControlLeaseState = {
@@ -84,6 +96,25 @@ const EMPTY_ODOM: GatewayTelemetryData['odom'] = {
   receivedAt: null
 }
 
+const EMPTY_LIDAR: LidarScanData = {
+  sectors: [],
+  angleMin: -Math.PI,
+  angleStep: (2 * Math.PI) / 72,
+  rangeMax: 12,
+  minRange: null,
+  receivedAt: null
+}
+
+const DEFAULT_NAVIGATION: NavigationState = {
+  active: false,
+  state: 'idle',
+  goal: null,
+  distanceRemaining: null,
+  minObstacleDist: null,
+  steerAngleDeg: 0,
+  message: ''
+}
+
 function buildRobotRuntime(full: RobotFullPayload): RobotRuntimeState {
   const topicsMap: Record<string, TopicRuntime> = {}
   for (const item of full.data.topics ?? []) {
@@ -93,9 +124,15 @@ function buildRobotRuntime(full: RobotFullPayload): RobotRuntimeState {
     config: { ...full.config },
     status: {
       ...full.status,
-      control: full.status.control ? { ...full.status.control } : { ...DEFAULT_CONTROL }
+      control: full.status.control ? { ...full.status.control } : { ...DEFAULT_CONTROL },
+      navigation: full.status.navigation ? { ...full.status.navigation } : { ...DEFAULT_NAVIGATION },
+      mockObstacles: full.status.mockObstacles ? full.status.mockObstacles.map((o) => ({ ...o })) : []
     },
     odom: { ...full.data.odom },
+    lidar: full.data.lidar
+      ? { ...full.data.lidar, sectors: [...full.data.lidar.sectors] }
+      : { ...EMPTY_LIDAR, sectors: [] },
+    plan: Array.isArray(full.data.plan) ? full.data.plan.map(([px, py]) => [px, py]) : [],
     distance: full.distance ?? full.data.distance ?? 0,
     battery: { ...full.data.battery },
     camera: { ...full.data.camera },
@@ -165,10 +202,18 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
   function applyRobotData(target: RobotRuntimeState, status: RobotStatusPayload, data: GatewayTelemetryData): void {
     target.status = {
       ...status,
-      control: status.control ? { ...status.control } : { ...DEFAULT_CONTROL }
+      control: status.control ? { ...status.control } : { ...DEFAULT_CONTROL },
+      navigation: status.navigation ? { ...status.navigation } : { ...DEFAULT_NAVIGATION },
+      mockObstacles: status.mockObstacles ? status.mockObstacles.map((o) => ({ ...o })) : []
     }
     target.battery = { ...data.battery }
     target.camera = { ...data.camera }
+    if (data.lidar) {
+      target.lidar = { ...data.lidar, sectors: [...data.lidar.sectors] }
+    }
+    if (Array.isArray(data.plan)) {
+      target.plan = data.plan.map(([px, py]) => [px, py])
+    }
 
     const prevOdomAt = target.odom.receivedAt
     target.odom = { ...data.odom }
@@ -348,6 +393,13 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
   })
 
   const odom = computed(() => activeRobot.value?.odom ?? EMPTY_ODOM)
+  const lidar = computed(() => activeRobot.value?.lidar ?? EMPTY_LIDAR)
+  const activeNavigation = computed<NavigationState>(
+    () => activeRobot.value?.status.navigation ?? DEFAULT_NAVIGATION
+  )
+  const activeMockObstacles = computed<MockObstacle[]>(
+    () => activeRobot.value?.status.mockObstacles ?? []
+  )
   const distance = computed(() => activeRobot.value?.distance ?? 0)
   const battery = computed(() => activeRobot.value?.battery ?? { voltage: null, receivedAt: null })
   const batteryLow = computed(
@@ -393,12 +445,46 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
                 applyPointOffset(tx, ty, offsetX, offsetY, offsetYawDeg)
               )
 
+        const nav = r.status.navigation ?? DEFAULT_NAVIGATION
+        const navGoalTransformed =
+          nav.goal !== null
+            ? (() => {
+                const [gx, gy] = applyPointOffset(
+                  nav.goal.x,
+                  nav.goal.y,
+                  offsetX,
+                  offsetY,
+                  offsetYawDeg
+                )
+                return {
+                  ...nav.goal,
+                  x: gx,
+                  y: gy,
+                  yawDeg:
+                    nav.goal.yawDeg !== null ? nav.goal.yawDeg + offsetYawDeg : null
+                }
+              })()
+            : null
+
+        const obstaclesTransformed = (r.status.mockObstacles ?? []).map((o) => {
+          const [ox, oy] = applyPointOffset(o.x, o.y, offsetX, offsetY, offsetYawDeg)
+          return { ...o, x: ox, y: oy }
+        })
+
+        const plan =
+          offsetX === 0 && offsetY === 0 && offsetYawDeg === 0
+            ? r.plan
+            : r.plan.map(([px, py]) =>
+                applyPointOffset(px, py, offsetX, offsetY, offsetYawDeg)
+              )
+
         return {
           id: r.config.id,
           name: r.config.name,
           color: r.config.color,
           isActive: r.config.id === activeRobotId.value,
           online: r.status.online,
+          upstreamSource: r.config.upstreamSource,
           source: r.odom.source,
           x: transformed.x,
           y: transformed.y,
@@ -406,7 +492,12 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
           vx: r.odom.vx,
           vy: r.odom.vy,
           distance: r.distance,
-          trail
+          trail,
+          plan,
+          lidar: r.lidar,
+          lidarYawOffsetDeg: r.config.lidarYawOffsetDeg ?? 0,
+          navigation: { ...nav, goal: navGoalTransformed },
+          mockObstacles: obstaclesTransformed
         }
       })
   )
@@ -545,6 +636,45 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     await gatewayService.clearTrail(all ? undefined : activeRobotId.value || undefined)
   }
 
+  async function startNavigation(req: NavGoalRequest, robotId?: string): Promise<string> {
+    const rid = robotId || activeRobotId.value
+    if (!gatewayService || !isConnected.value || !rid) {
+      throw new Error('未连接到本地后端或未选中目标小车')
+    }
+    const res = await gatewayService.startNavigation(rid, req)
+    if (robots[rid]) {
+      robots[rid].status.navigation = res.navigation
+    }
+    return res.message
+  }
+
+  async function cancelNavigation(robotId?: string): Promise<void> {
+    const rid = robotId || activeRobotId.value
+    if (!gatewayService || !isConnected.value || !rid) return
+    const nav = await gatewayService.cancelNavigation(rid)
+    if (robots[rid]) {
+      robots[rid].status.navigation = nav
+    }
+  }
+
+  async function addMockObstacle(x: number, y: number, radius = 0.28, robotId?: string): Promise<void> {
+    const rid = robotId || activeRobotId.value
+    if (!gatewayService || !isConnected.value || !rid) return
+    const list = await gatewayService.addMockObstacle(rid, x, y, radius)
+    if (robots[rid]) {
+      robots[rid].status.mockObstacles = list
+    }
+  }
+
+  async function clearMockObstacles(robotId?: string): Promise<void> {
+    const rid = robotId || activeRobotId.value
+    if (!gatewayService || !isConnected.value || !rid) return
+    await gatewayService.clearMockObstacles(rid)
+    if (robots[rid]) {
+      robots[rid].status.mockObstacles = []
+    }
+  }
+
   async function setGatewayOrigin(origin: string): Promise<void> {
     profile.gatewayOrigin = origin.trim()
     saveConnectionProfile({ ...profile })
@@ -601,6 +731,9 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     battery,
     batteryLow,
     odom,
+    lidar,
+    activeNavigation,
+    activeMockObstacles,
     distance,
     camera,
     speedHistory,
@@ -620,6 +753,10 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     releaseTeleop,
     startSyncMission,
     stopSyncMission,
+    startNavigation,
+    cancelNavigation,
+    addMockObstacle,
+    clearMockObstacles,
     setActiveCameraEnabled,
     addRobot,
     updateRobot,

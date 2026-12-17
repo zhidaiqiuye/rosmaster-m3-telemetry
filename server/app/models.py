@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 UpstreamSource = Literal["mock", "rosbridge", "udp_bridge"]
 PoseSource = Literal["odom", "odom_raw", "integrate", "none"]
 CmdLoopHz = Literal[20, 50, 100]
+NavMode = Literal["local_vfh", "nav2"]
 
 
 class ConnectionConfig(BaseModel):
@@ -27,6 +28,7 @@ class RobotConfig(BaseModel):
     offsetX: float = 0.0
     offsetY: float = 0.0
     offsetYawDeg: float = 0.0
+    lidarYawOffsetDeg: float = Field(default=0.0, ge=-180.0, le=180.0)
     speedScale: float = Field(default=1.0, ge=0.5, le=1.5)
     enabled: bool = True
 
@@ -52,6 +54,7 @@ class RobotCreateRequest(BaseModel):
     offsetX: float = 0.0
     offsetY: float = 0.0
     offsetYawDeg: float = 0.0
+    lidarYawOffsetDeg: float = Field(default=0.0, ge=-180.0, le=180.0)
     speedScale: float = Field(default=1.0, ge=0.5, le=1.5)
     enabled: bool = True
 
@@ -67,6 +70,24 @@ class SyncMissionRequest(BaseModel):
     wz: float = Field(default=0.0, ge=-3.0, le=3.0)
     durationSec: float = Field(default=3.0, gt=0.1, le=30.0)
     distanceM: Optional[float] = Field(default=None, gt=0.0, le=50.0)
+
+
+class NavGoalRequest(BaseModel):
+    mode: NavMode = "local_vfh"
+    frameId: str = "map"
+    x: float
+    y: float
+    yawDeg: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    maxSpeed: float = Field(default=0.30, ge=0.10, le=0.80)
+    safetyDist: float = Field(default=0.45, ge=0.25, le=1.20)
+    avoidObstacles: bool = True
+    goalTolerance: float = Field(default=0.08, ge=0.03, le=0.50)
+
+
+class MockObstacleRequest(BaseModel):
+    x: float
+    y: float
+    radius: float = Field(default=0.28, ge=0.10, le=1.50)
 
 
 class ClientControlMessage(BaseModel):

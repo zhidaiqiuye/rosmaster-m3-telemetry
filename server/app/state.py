@@ -56,6 +56,8 @@ DEFAULT_TOPICS = (
     ("battery", "电池电压", "/battery", "std_msgs/msg/Float32"),
     ("odom", "里程计", "/odom_raw", "nav_msgs/msg/Odometry"),
     ("imu", "IMU 惯导", "/imu/data_raw", "sensor_msgs/msg/Imu"),
+    ("lidar", "激光雷达", "/scan", "sensor_msgs/msg/LaserScan"),
+    ("plan", "Nav2 规划路径", "/plan", "nav_msgs/msg/Path"),
     ("camera", "摄像头", "/camera/rgb/image_raw/compressed", "sensor_msgs/msg/CompressedImage"),
 )
 
@@ -116,6 +118,16 @@ class TelemetryStore:
             "wz": None,
             "receivedAt": None,
         }
+        self.lidar: dict[str, Any] = {
+            "sectors": [],
+            "angleMin": -math.pi,
+            "angleStep": (2.0 * math.pi) / 72.0,
+            "rangeMax": 12.0,
+            "minRange": None,
+            "receivedAt": None,
+        }
+        self.lidar_monotonic: float = 0.0
+        self.plan: list[list[float]] = []
         self.topics: dict[str, TopicState] = {}
         self._init_topics()
 
@@ -158,6 +170,16 @@ class TelemetryStore:
         self.camera = {"src": None, "format": "", "fps": 0, "receivedAt": None}
         self._camera_stamps.clear()
         self.cmd_echo = {"vx": None, "vy": None, "wz": None, "receivedAt": None}
+        self.lidar = {
+            "sectors": [],
+            "angleMin": -math.pi,
+            "angleStep": (2.0 * math.pi) / 72.0,
+            "rangeMax": 12.0,
+            "minRange": None,
+            "receivedAt": None,
+        }
+        self.lidar_monotonic = 0.0
+        self.plan = []
         self._init_topics()
         self.version += 1
 
@@ -303,6 +325,58 @@ class TelemetryStore:
     def update_cmd_echo(self, vx: float, vy: float, wz: float) -> None:
         self.cmd_echo = {"vx": vx, "vy": vy, "wz": wz, "receivedAt": self._wall_ms()}
 
+    def update_lidar(
+        self,
+        *,
+        sectors: list[Optional[float]],
+        angle_min: float = -math.pi,
+        angle_step: Optional[float] = None,
+        range_max: float = 12.0,
+        min_range: Optional[float] = None,
+        topic_name: Optional[str] = None,
+        sender: Optional[str] = None,
+    ) -> None:
+        ts = self._wall_ms()
+        count = len(sectors)
+        step = angle_step if angle_step is not None else ((2.0 * math.pi) / max(1, count))
+        computed_min = min_range
+        if computed_min is None:
+            valid = [float(d) for d in sectors if isinstance(d, (int, float)) and math.isfinite(d)]
+            computed_min = round(min(valid), 3) if valid else None
+        self.lidar = {
+            "sectors": list(sectors),
+            "angleMin": float(angle_min),
+            "angleStep": float(step),
+            "rangeMax": float(range_max),
+            "minRange": computed_min,
+            "receivedAt": ts,
+        }
+        self.lidar_monotonic = self._clock()
+        self._mark_topic("lidar", name=topic_name)
+        self._touch_rx(sender)
+
+    def lidar_age_sec(self) -> float:
+        if self.lidar_monotonic <= 0.0:
+            return float("inf")
+        return max(0.0, self._clock() - self.lidar_monotonic)
+
+    def update_plan(
+        self,
+        points: list[list[float]],
+        *,
+        topic_name: Optional[str] = None,
+        sender: Optional[str] = None,
+    ) -> None:
+        self.plan = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in points if len(p) >= 2][:120]
+        if self.plan:
+            self._mark_topic("plan", name=topic_name)
+        self._touch_rx(sender)
+
+    def clear_plan(self) -> None:
+        if self.plan:
+            self.plan = []
+            self.version += 1
+
     def clear_trail(self) -> None:
         self.trail.clear()
         self.distance = 0.0
@@ -339,6 +413,15 @@ class TelemetryStore:
             "distance": round(self.distance, 4),
             "battery": dict(self.battery),
             "imu": dict(self.imu),
+            "lidar": {
+                "sectors": list(self.lidar["sectors"]),
+                "angleMin": self.lidar["angleMin"],
+                "angleStep": self.lidar["angleStep"],
+                "rangeMax": self.lidar["rangeMax"],
+                "minRange": self.lidar["minRange"],
+                "receivedAt": self.lidar["receivedAt"],
+            },
+            "plan": list(self.plan),
             "camera": dict(self.camera),
             "cmdEcho": dict(self.cmd_echo),
             "topics": [t.to_dict() for t in self.topics.values()],

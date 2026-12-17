@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -13,7 +14,8 @@ from typing import Any, Callable, Coroutine, Optional
 from uuid import uuid4
 
 from .adapters import BaseAdapter, MockCarAdapter, RosbridgeUpstreamAdapter, UdpBridgeAdapter
-from .models import FleetSettings, RobotConfig, RobotCreateRequest, SyncMissionRequest
+from .models import FleetSettings, NavGoalRequest, RobotConfig, RobotCreateRequest, SyncMissionRequest
+from .navigator import LidarNavigator
 from .state import ControlGuard, TelemetryStore, VelocitySmoother
 
 log = logging.getLogger("m3-server.fleet")
@@ -180,6 +182,24 @@ class SharedUdpAdapter(BaseAdapter):
                 float(cmd.get("wz", 0.0)),
             )
 
+        lidar = pkt.get("lidar")
+        if isinstance(lidar, dict) and isinstance(lidar.get("sectors"), list):
+            self.store.update_lidar(
+                sectors=lidar["sectors"],
+                angle_min=float(lidar.get("angle_min", -math.pi)),
+                angle_step=float(
+                    lidar.get("angle_step", (2.0 * math.pi) / max(1, len(lidar["sectors"])))
+                ),
+                range_max=float(lidar.get("range_max", 12.0)),
+                min_range=lidar.get("min_range"),
+                topic_name="/scan",
+                sender=sender_ip,
+            )
+
+        plan = pkt.get("plan")
+        if isinstance(plan, list):
+            self.store.update_plan(plan, topic_name="/plan", sender=sender_ip)
+
     async def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
         target_ip = self._last_sender_ip or self.config.carHost
         if not target_ip:
@@ -198,6 +218,41 @@ class SharedUdpAdapter(BaseAdapter):
             self.hub.send_udp(payload, (target_ip, self._last_cmd_port))
         except OSError as exc:
             self.last_error = f"UDP 下发失败: {exc}"
+
+    async def send_nav2_goal(
+        self, x: float, y: float, yaw_rad: float, frame_id: str = "map"
+    ) -> None:
+        target_ip = self._last_sender_ip or self.config.carHost
+        if not target_ip:
+            return
+        payload = json.dumps(
+            {
+                "type": "nav2_goal",
+                "car_id": self.robot_id,
+                "x": float(x),
+                "y": float(y),
+                "yaw": float(yaw_rad),
+                "frame_id": frame_id,
+                "t": time.time(),
+            }
+        ).encode("utf-8")
+        try:
+            self.hub.send_udp(payload, (target_ip, self._last_cmd_port))
+        except OSError as exc:
+            self.last_error = f"UDP 下发 Nav2 目标失败: {exc}"
+
+    async def cancel_nav2_goal(self) -> None:
+        self.store.clear_plan()
+        target_ip = self._last_sender_ip or self.config.carHost
+        if target_ip:
+            payload = json.dumps(
+                {"type": "nav2_cancel", "car_id": self.robot_id, "t": time.time()}
+            ).encode("utf-8")
+            try:
+                self.hub.send_udp(payload, (target_ip, self._last_cmd_port))
+            except OSError as exc:
+                self.last_error = f"UDP 取消 Nav2 目标失败: {exc}"
+        await self.send_stop_burst()
 
 
 class RobotSession:
@@ -218,6 +273,7 @@ class RobotSession:
         self.store = TelemetryStore()
         self.guard = ControlGuard()
         self.smoother = VelocitySmoother()
+        self.navigator = LidarNavigator()
         self.adapter: Optional[BaseAdapter] = None
         self._control_task: Optional[asyncio.Task[None]] = None
         self._zero_tail_remaining: int = 0
@@ -273,10 +329,66 @@ class RobotSession:
         await self.start()
 
     async def immediate_stop(self) -> None:
+        was_nav2 = self.navigator.is_active() and self.navigator.mode == "nav2"
+        self.navigator.cancel("已触发急停/停止，自主导航已中止")
+        self.store.clear_plan()
         self.smoother.reset_zero()
         self._zero_tail_remaining = 0
         if self.adapter is not None:
-            await self.adapter.send_stop_burst()
+            if was_nav2:
+                await self.adapter.cancel_nav2_goal()
+            else:
+                await self.adapter.send_stop_burst()
+
+    async def start_navigation(self, req: NavGoalRequest) -> tuple[bool, str]:
+        if not self.config.enabled:
+            return False, f"{self.config.name} 未启用"
+        if self.guard.holder_id is not None and self.guard.holder_id not in ("__nav__", "__nav2__"):
+            return False, f"{self.config.name} 正被其他操作占用，请先释放遥控或中止同步任务"
+
+        if req.mode == "nav2":
+            if self.adapter is None:
+                return False, f"{self.config.name} 上游连接尚未就绪"
+            self.guard.acquire("__nav2__")
+            self.smoother.reset_zero()
+            self._zero_tail_remaining = 0
+            self.navigator.start(req)
+            yaw_rad = math.radians(req.yawDeg) if req.yawDeg is not None else float(self.store.odom.get("yaw") or 0.0)
+            await self.adapter.send_nav2_goal(req.x, req.y, yaw_rad, req.frameId)
+            self.store.version += 1
+            return True, f"已向 {self.config.name} 车端 Nav2 下发目标 ({req.x:.2f}, {req.y:.2f})"
+
+        if self.store.odom["x"] is None or self.store.odom["y"] is None:
+            return False, f"{self.config.name} 暂无里程计位姿，无法启动导航"
+        if req.avoidObstacles and (
+            not self.store.lidar["sectors"] or self.store.lidar_age_sec() > 1.0
+        ):
+            return False, f"{self.config.name} 未收到有效激光雷达 /scan 数据，拒绝盲开"
+
+        self.store.clear_plan()
+        self.guard.acquire("__nav__")
+        self.navigator.start(req)
+        self.store.version += 1
+        return True, f"{self.config.name} 开始自主导航至 ({req.x:.2f}, {req.y:.2f})"
+
+    async def cancel_navigation(self, reason: str = "用户取消导航") -> bool:
+        was_nav2 = self.navigator.mode == "nav2" and (
+            self.navigator.is_active() or self.guard.holder_id == "__nav2__"
+        )
+        was_active = self.navigator.cancel(reason)
+        if self.guard.holder_id in ("__nav__", "__nav2__"):
+            self.guard.release(self.guard.holder_id)
+        self.store.clear_plan()
+        if was_active or was_nav2:
+            self.smoother.reset_zero()
+            self._zero_tail_remaining = 0
+            if self.adapter is not None:
+                if was_nav2:
+                    await self.adapter.cancel_nav2_goal()
+                else:
+                    await self.adapter.send_stop_burst()
+            self.store.version += 1
+        return was_active or was_nav2
 
     async def _control_loop(self) -> None:
         last_tick = time.monotonic()
@@ -298,6 +410,51 @@ class RobotSession:
 
             if self.adapter is None:
                 continue
+
+            if self.navigator.is_active():
+                if self.navigator.mode == "nav2":
+                    if self.guard.holder_id != "__nav2__":
+                        self.navigator.cancel("控制权已被接管，Nav2 监控已中止")
+                    else:
+                        res = self.navigator.monitor_nav2(
+                            odom=self.store.odom, lidar=self.store.lidar
+                        )
+                        if res.finished:
+                            self.guard.release("__nav2__")
+                            self.store.clear_plan()
+                            self.store.version += 1
+                            if res.notice:
+                                await self._on_deadman(
+                                    self.config.id, f"{self.config.name}：{res.notice}"
+                                )
+                    # Nav2 运行期间绝不下发 /cmd_vel，避免与车端 Nav2 控制器冲突
+                    continue
+
+                if self.guard.holder_id != "__nav__":
+                    self.navigator.cancel("控制权已被接管，导航已中止")
+                else:
+                    res = self.navigator.compute_cmd(
+                        odom=self.store.odom,
+                        lidar=self.store.lidar,
+                        lidar_age_sec=self.store.lidar_age_sec(),
+                        lidar_yaw_offset_deg=self.config.lidarYawOffsetDeg,
+                        speed_scale=self.config.speedScale,
+                    )
+                    if res.finished:
+                        self.guard.release("__nav__")
+                        self.smoother.reset_zero()
+                        self._zero_tail_remaining = 3
+                        self.store.version += 1
+                        try:
+                            await self.adapter.send_cmd_vel(0.0, 0.0, 0.0)
+                        except Exception as exc:
+                            log.warning("[%s] nav finish stop failed: %s", self.config.id, exc)
+                        if res.notice:
+                            await self._on_deadman(
+                                self.config.id, f"{self.config.name}：{res.notice}"
+                            )
+                        continue
+                    self.guard.accept_cmd("__nav__", res.vx, res.vy, res.wz)
 
             target = self.guard.active_target()
             prev = self.smoother.current
@@ -330,11 +487,16 @@ class RobotSession:
                 "lastError": None if not self.config.enabled else "未启动",
             }
         )
+        mock_obstacles = (
+            self.adapter.list_obstacles() if isinstance(self.adapter, MockCarAdapter) else []
+        )
         return {
             **self.store.status_dict(),
             **adapter_info,
             "enabled": self.config.enabled,
             "control": self.guard.status_for(client_id),
+            "navigation": self.navigator.snapshot(),
+            "mockObstacles": mock_obstacles,
         }
 
     def full_payload(self, client_id: Optional[str] = None) -> dict[str, Any]:

@@ -12,11 +12,15 @@ const props = defineProps<{
   robots: MapRobotView[]
   connected: boolean
   expanded?: boolean
+  draftGoal?: { x: number; y: number } | null
 }>()
 
 const emit = defineEmits<{
   (e: 'clear-trail', all: boolean): void
   (e: 'toggle-expand'): void
+  (e: 'pick-goal', x: number, y: number): void
+  (e: 'add-obstacle', x: number, y: number): void
+  (e: 'clear-obstacles'): void
 }>()
 
 const { theme } = useTheme()
@@ -25,6 +29,8 @@ const wrapRef = ref<HTMLDivElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const follow = ref(true)
 const showRings = ref(true)
+const showLidar = ref(true)
+const interactMode = ref<'pan' | 'goal' | 'obstacle'>('pan')
 
 const scaleBar = reactive({
   meters: 0.5,
@@ -52,10 +58,13 @@ const palette = reactive({
 let rafId: number | null = null
 let resizeObserver: ResizeObserver | null = null
 let dragStart: [number, number] | null = null
+let pointerDownPos: [number, number] | null = null
+let pointerMoved = false
 
 const activeRobot = computed(
   () => props.robots.find((r) => r.isActive) ?? props.robots[0] ?? null
 )
+const activeIsMock = computed(() => activeRobot.value?.upstreamSource === 'mock')
 
 const anyPose = computed(() =>
   props.robots.some((r) => r.x !== null && r.y !== null && r.yaw !== null)
@@ -250,6 +259,139 @@ function drawRobotBody(
   ctx.restore()
 }
 
+function drawMockObstacles(
+  ctx: CanvasRenderingContext2D,
+  robot: MapRobotView,
+  width: number,
+  height: number
+): void {
+  if (!robot.mockObstacles || robot.mockObstacles.length === 0) return
+  ctx.save()
+  for (const obs of robot.mockObstacles) {
+    const [sx, sy] = worldToScreen(obs.x, obs.y, view, width, height)
+    const rPx = Math.max(4, obs.radius * view.scale)
+    ctx.beginPath()
+    ctx.arc(sx, sy, rPx, 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(224, 86, 75, 0.22)'
+    ctx.fill()
+    ctx.lineWidth = 1.4
+    ctx.setLineDash([4, 3])
+    ctx.strokeStyle = 'rgba(224, 86, 75, 0.85)'
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function drawLidarScan(
+  ctx: CanvasRenderingContext2D,
+  robot: MapRobotView,
+  width: number,
+  height: number
+): void {
+  if (!showLidar.value) return
+  if (robot.x === null || robot.y === null || robot.yaw === null) return
+  const sectors = robot.lidar?.sectors
+  if (!sectors || sectors.length === 0) return
+
+  const angleMin = robot.lidar.angleMin ?? -Math.PI
+  const angleStep = robot.lidar.angleStep ?? (2 * Math.PI) / sectors.length
+  const lidarOffset = ((robot.lidarYawOffsetDeg ?? 0) * Math.PI) / 180
+  const rx = robot.x
+  const ry = robot.y
+  const ryaw = robot.yaw
+
+  ctx.save()
+  for (let i = 0; i < sectors.length; i += 1) {
+    const dist = sectors[i]
+    if (dist === null || dist === undefined || !Number.isFinite(dist) || dist <= 0.05) continue
+    const worldAng = ryaw + angleMin + (i + 0.5) * angleStep + lidarOffset
+    const px = rx + dist * Math.cos(worldAng)
+    const py = ry + dist * Math.sin(worldAng)
+    const [sx, sy] = worldToScreen(px, py, view, width, height)
+    if (dist < 0.48) {
+      ctx.fillStyle = '#e0564b'
+    } else if (dist < 0.95) {
+      ctx.fillStyle = '#f0a43a'
+    } else {
+      ctx.fillStyle = robot.isActive ? 'rgba(76, 194, 214, 0.85)' : 'rgba(76, 194, 214, 0.35)'
+    }
+    ctx.beginPath()
+    ctx.arc(sx, sy, robot.isActive ? 2.6 : 1.8, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  ctx.restore()
+}
+
+function drawNavPlan(
+  ctx: CanvasRenderingContext2D,
+  robot: MapRobotView,
+  width: number,
+  height: number
+): void {
+  const pts = robot.plan
+  if (!pts || pts.length < 2) return
+  ctx.save()
+  ctx.beginPath()
+  for (let i = 0; i < pts.length; i += 1) {
+    const [sx, sy] = worldToScreen(pts[i][0], pts[i][1], view, width, height)
+    if (i === 0) ctx.moveTo(sx, sy)
+    else ctx.lineTo(sx, sy)
+  }
+  ctx.lineWidth = robot.isActive ? 2.6 : 1.8
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.setLineDash([6, 4])
+  ctx.strokeStyle = 'rgba(79, 178, 134, 0.92)'
+  ctx.stroke()
+  ctx.restore()
+}
+
+function drawNavGoal(
+  ctx: CanvasRenderingContext2D,
+  robot: MapRobotView,
+  gx: number,
+  gy: number,
+  isDraft: boolean,
+  width: number,
+  height: number
+): void {
+  const [gsx, gsy] = worldToScreen(gx, gy, view, width, height)
+  ctx.save()
+
+  if (robot.x !== null && robot.y !== null) {
+    const [rsx, rsy] = worldToScreen(robot.x, robot.y, view, width, height)
+    ctx.beginPath()
+    ctx.setLineDash([5, 5])
+    ctx.lineWidth = isDraft ? 1.2 : 1.8
+    ctx.strokeStyle = isDraft ? 'rgba(79, 178, 134, 0.55)' : 'rgba(79, 178, 134, 0.9)'
+    ctx.moveTo(rsx, rsy)
+    ctx.lineTo(gsx, gsy)
+    ctx.stroke()
+    ctx.setLineDash([])
+  }
+
+  // 靶心圆
+  const color = isDraft ? '#f0a43a' : '#4fb286'
+  ctx.strokeStyle = color
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.arc(gsx, gsy, 10, 0, Math.PI * 2)
+  ctx.stroke()
+  ctx.beginPath()
+  ctx.arc(gsx, gsy, 3.5, 0, Math.PI * 2)
+  ctx.fillStyle = color
+  ctx.fill()
+
+  ctx.font = '600 10px Consolas, monospace'
+  ctx.fillStyle = color
+  ctx.fillText(
+    `${isDraft ? '预设目标' : '目标'} (${gx.toFixed(2)}, ${gy.toFixed(2)})`,
+    gsx + 12,
+    gsy - 6
+  )
+  ctx.restore()
+}
+
 function drawFrame(): void {
   const canvas = canvasRef.value
   if (!canvas) return
@@ -317,7 +459,23 @@ function drawFrame(): void {
     ...props.robots.filter((r) => r.isActive)
   ]
   for (const r of ordered) {
+    drawMockObstacles(ctx, r, width, height)
+  }
+  for (const r of ordered) {
+    drawLidarScan(ctx, r, width, height)
+  }
+  for (const r of ordered) {
     drawRobotTrail(ctx, r, width, height)
+  }
+  for (const r of ordered) {
+    drawNavPlan(ctx, r, width, height)
+  }
+  for (const r of ordered) {
+    if (r.navigation?.goal && (r.navigation.active || r.navigation.state === 'reached')) {
+      drawNavGoal(ctx, r, r.navigation.goal.x, r.navigation.goal.y, false, width, height)
+    } else if (r.isActive && props.draftGoal) {
+      drawNavGoal(ctx, r, props.draftGoal.x, props.draftGoal.y, true, width, height)
+    }
   }
   for (const r of ordered) {
     drawRobotBody(ctx, r, width, height)
@@ -329,21 +487,54 @@ function tick(): void {
   rafId = requestAnimationFrame(tick)
 }
 
+function toggleMode(mode: 'goal' | 'obstacle'): void {
+  interactMode.value = interactMode.value === mode ? 'pan' : mode
+}
+
 function onPointerDown(event: PointerEvent): void {
   dragStart = [event.clientX, event.clientY]
-  follow.value = false
+  pointerDownPos = [event.clientX, event.clientY]
+  pointerMoved = false
+  if (interactMode.value === 'pan') {
+    follow.value = false
+  }
   ;(event.currentTarget as HTMLElement)?.setPointerCapture?.(event.pointerId)
 }
 
 function onPointerMove(event: PointerEvent): void {
   if (!dragStart) return
-  view.ox -= (event.clientX - dragStart[0]) / view.scale
-  view.oy += (event.clientY - dragStart[1]) / view.scale
+  if (pointerDownPos) {
+    const dist = Math.hypot(event.clientX - pointerDownPos[0], event.clientY - pointerDownPos[1])
+    if (dist > 5) {
+      pointerMoved = true
+      follow.value = false
+    }
+  }
+  if (interactMode.value === 'pan' || pointerMoved) {
+    view.ox -= (event.clientX - dragStart[0]) / view.scale
+    view.oy += (event.clientY - dragStart[1]) / view.scale
+  }
   dragStart = [event.clientX, event.clientY]
 }
 
-function onPointerUp(): void {
+function onPointerUp(event: PointerEvent): void {
+  if (!pointerMoved && pointerDownPos && interactMode.value !== 'pan') {
+    const canvas = canvasRef.value
+    if (canvas) {
+      const rect = canvas.getBoundingClientRect()
+      const sx = event.clientX - rect.left
+      const sy = event.clientY - rect.top
+      const [wx, wy] = screenToWorld(sx, sy, view, rect.width, rect.height)
+      if (interactMode.value === 'goal') {
+        emit('pick-goal', Number(wx.toFixed(2)), Number(wy.toFixed(2)))
+      } else if (interactMode.value === 'obstacle') {
+        emit('add-obstacle', Number(wx.toFixed(2)), Number(wy.toFixed(2)))
+      }
+    }
+  }
   dragStart = null
+  pointerDownPos = null
+  pointerMoved = false
 }
 
 function onWheel(event: WheelEvent): void {
@@ -401,6 +592,35 @@ onBeforeUnmount(() => {
           <input v-model="showRings" type="checkbox" />
           <span>距离环</span>
         </label>
+        <label class="toggle">
+          <input v-model="showLidar" type="checkbox" />
+          <span>雷达点云</span>
+        </label>
+        <button
+          type="button"
+          class="tool-btn"
+          :class="{ 'tool-btn--active': interactMode === 'goal' }"
+          @click="toggleMode('goal')"
+        >
+          {{ interactMode === 'goal' ? '选点中(点击地图)' : '点击选点' }}
+        </button>
+        <button
+          v-if="activeIsMock"
+          type="button"
+          class="tool-btn"
+          :class="{ 'tool-btn--warn': interactMode === 'obstacle' }"
+          @click="toggleMode('obstacle')"
+        >
+          {{ interactMode === 'obstacle' ? '放路障中' : '+模拟路障' }}
+        </button>
+        <button
+          v-if="activeIsMock && (activeRobot?.mockObstacles?.length ?? 0) > 0"
+          type="button"
+          class="tool-btn"
+          @click="emit('clear-obstacles')"
+        >
+          清路障
+        </button>
         <button type="button" class="tool-btn" @click="recenterOrigin">回原点</button>
         <button type="button" class="tool-btn" @click="emit('clear-trail', false)">清当前轨迹</button>
         <button
@@ -421,6 +641,7 @@ onBeforeUnmount(() => {
       <canvas
         ref="canvasRef"
         class="canvas"
+        :class="{ 'canvas--crosshair': interactMode !== 'pan' }"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
@@ -530,6 +751,18 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
+.tool-btn--active {
+  border-color: var(--status-ok, #4fb286);
+  color: var(--status-ok, #4fb286);
+  background: rgba(79, 178, 134, 0.14);
+}
+
+.tool-btn--warn {
+  border-color: var(--status-warn, #f0a43a);
+  color: var(--status-warn, #f0a43a);
+  background: rgba(240, 164, 58, 0.14);
+}
+
 .stage {
   position: relative;
   flex: 1;
@@ -543,6 +776,10 @@ onBeforeUnmount(() => {
   height: 100%;
   cursor: grab;
   touch-action: none;
+}
+
+.canvas--crosshair {
+  cursor: crosshair;
 }
 
 .canvas:active {

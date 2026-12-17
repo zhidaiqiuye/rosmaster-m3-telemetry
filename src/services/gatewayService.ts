@@ -3,6 +3,10 @@
  */
 import type {
   FleetSettings,
+  LidarScanData,
+  MockObstacle,
+  NavGoalRequest,
+  NavigationState,
   PoseSource,
   RobotConfig,
   SyncMissionRequest,
@@ -30,6 +34,8 @@ export interface RobotStatusPayload {
   cmdVelOtherPublishers?: string[]
   enabled: boolean
   control: ControlLeaseState
+  navigation?: NavigationState
+  mockObstacles?: MockObstacle[]
 }
 
 export interface GatewayTelemetryData {
@@ -54,6 +60,8 @@ export interface GatewayTelemetryData {
     gz: number | null
     receivedAt: number | null
   }
+  lidar?: LidarScanData
+  plan?: Array<[number, number]>
   camera: {
     src: string | null
     format: string
@@ -409,5 +417,67 @@ export class GatewayService {
       : '/api/fleet/trail/clear'
     const res = await fetch(`${this.httpBase}${path}`, { method: 'POST' })
     if (!res.ok) throw new Error(`清除轨迹失败 (HTTP ${res.status})`)
+  }
+
+  async startNavigation(
+    robotId: string,
+    req: NavGoalRequest
+  ): Promise<{ message: string; navigation: NavigationState }> {
+    const res = await fetch(
+      `${this.httpBase}/api/fleet/robots/${encodeURIComponent(robotId)}/navigate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req)
+      }
+    )
+    if (!res.ok) {
+      let detail = `启动自主导航失败 (HTTP ${res.status})`
+      try {
+        const body = (await res.json()) as { detail?: string }
+        if (body.detail) detail = body.detail
+      } catch {
+        /* 忽略 */
+      }
+      throw new Error(detail)
+    }
+    return (await res.json()) as { message: string; navigation: NavigationState }
+  }
+
+  async cancelNavigation(robotId: string): Promise<NavigationState> {
+    const res = await fetch(
+      `${this.httpBase}/api/fleet/robots/${encodeURIComponent(robotId)}/navigate/cancel`,
+      { method: 'POST' }
+    )
+    if (!res.ok) throw new Error(`取消自主导航失败 (HTTP ${res.status})`)
+    const body = (await res.json()) as { navigation: NavigationState }
+    return body.navigation
+  }
+
+  async addMockObstacle(
+    robotId: string,
+    x: number,
+    y: number,
+    radius = 0.28
+  ): Promise<MockObstacle[]> {
+    const res = await fetch(
+      `${this.httpBase}/api/fleet/robots/${encodeURIComponent(robotId)}/mock-obstacles`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ x, y, radius })
+      }
+    )
+    if (!res.ok) throw new Error(`添加模拟障碍物失败 (HTTP ${res.status})`)
+    const body = (await res.json()) as { obstacles: MockObstacle[] }
+    return body.obstacles
+  }
+
+  async clearMockObstacles(robotId: string): Promise<void> {
+    const res = await fetch(
+      `${this.httpBase}/api/fleet/robots/${encodeURIComponent(robotId)}/mock-obstacles`,
+      { method: 'DELETE' }
+    )
+    if (!res.ok) throw new Error(`清空模拟障碍物失败 (HTTP ${res.status})`)
   }
 }

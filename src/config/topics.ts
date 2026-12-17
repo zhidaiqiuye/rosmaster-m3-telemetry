@@ -28,8 +28,70 @@ export interface RobotConfig {
   offsetX: number
   offsetY: number
   offsetYawDeg: number
+  lidarYawOffsetDeg?: number
   speedScale: number
   enabled: boolean
+}
+
+export interface LidarScanData {
+  sectors: Array<number | null>
+  angleMin: number
+  angleStep: number
+  rangeMax: number
+  minRange: number | null
+  receivedAt: number | null
+}
+
+export type NavMode = 'local_vfh' | 'nav2'
+
+export type NavStatus =
+  | 'idle'
+  | 'navigating'
+  | 'avoiding'
+  | 'reached'
+  | 'blocked'
+  | 'stuck'
+  | 'lidar_stale'
+  | 'cancelled'
+
+export interface NavGoalRequest {
+  mode?: NavMode
+  frameId?: string
+  x: number
+  y: number
+  yawDeg?: number | null
+  maxSpeed: number
+  safetyDist: number
+  avoidObstacles: boolean
+  goalTolerance?: number
+}
+
+export interface NavigationState {
+  active: boolean
+  mode?: NavMode
+  state: NavStatus
+  goal: {
+    mode?: NavMode
+    frameId?: string
+    x: number
+    y: number
+    yawDeg: number | null
+    maxSpeed: number
+    safetyDist: number
+    avoidObstacles: boolean
+    goalTolerance: number
+  } | null
+  distanceRemaining: number | null
+  minObstacleDist: number | null
+  steerAngleDeg: number
+  message: string
+}
+
+export interface MockObstacle {
+  id: string
+  x: number
+  y: number
+  radius: number
 }
 
 export interface SyncMissionRequest {
@@ -158,6 +220,20 @@ export const TOPICS = {
     name: '/odom_raw',
     messageType: 'nav_msgs/msg/Odometry',
     throttleRate: 50
+  },
+  lidar: {
+    key: 'lidar',
+    label: '激光雷达',
+    name: '/scan',
+    messageType: 'sensor_msgs/msg/LaserScan',
+    throttleRate: 100
+  },
+  plan: {
+    key: 'plan',
+    label: 'Nav2 规划路径',
+    name: '/plan',
+    messageType: 'nav_msgs/msg/Path',
+    throttleRate: 200
   },
   camera: {
     key: 'camera',
