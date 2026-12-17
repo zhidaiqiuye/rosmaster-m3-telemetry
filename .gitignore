@@ -1,4 +1,21 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+*.local
+*.tsbuildinfo
+
+# Python caches & virtualenvs
 __pycache__/
-*.pyc
-.claude/
-.env
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local runtime fleet IP config
+server/fleet_config.json
+
+# Editor & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

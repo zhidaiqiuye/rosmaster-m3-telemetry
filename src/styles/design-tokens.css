@@ -1,0 +1,234 @@
+/* ==========================================================================
+   design-tokens.css — 多主题唯一取值来源
+   支持三套可扩展工作台主题：
+     - dark  暗黑调试台（默认，低饱和深炭灰，适合长时间盯屏）
+     - light 浅色实验室（高对比冷白底，适合明亮室内与户外强光）
+     - hud   航电高对比（深空纯黑底 + 锐利信号色，适合暗室大屏监控）
+   ========================================================================== */
+
+:root,
+[data-theme='dark'] {
+  /* ---- 色彩：底与线 ---- */
+  --bg-canvas: #0e1116;
+  --bg-panel: #161a21;
+  --bg-raised: #1d222b;
+  --bg-elevated: rgba(22, 26, 33, 0.88);
+  --line: #2a313c;
+  --line-strong: #3c4656;
+
+  /* ---- 色彩：文字 ---- */
+  --text-primary: #e6e9ef;
+  --text-secondary: #9aa4b2;
+  --text-muted: #6b7583;
+
+  /* ---- 色彩：信号 ---- */
+  --accent-amber: #f0a43a;
+  --signal-cyan: #4cc2d6;
+  --ok: #4fb286;
+  --danger: #e0564b;
+  --on-danger: #0e1116;
+
+  /* ---- 语义别名 ---- */
+  --surface-page: var(--bg-canvas);
+  --surface-panel: var(--bg-panel);
+  --surface-inset: var(--bg-raised);
+  --surface-elevated: var(--bg-elevated);
+  --border-subtle: var(--line);
+  --border-strong: var(--line-strong);
+  --series-linear: var(--signal-cyan);
+  --series-strafe: var(--ok);
+  --series-angular: var(--accent-amber);
+  --status-live: var(--ok);
+  --status-warn: var(--accent-amber);
+  --status-fault: var(--danger);
+  --focus-ring: var(--accent-amber);
+  --armed-glow: rgba(240, 164, 58, 0.24);
+  --danger-glow: rgba(224, 86, 75, 0.28);
+  --shadow-panel: none;
+
+  /* ---- 2D 地图专用对比令牌 ---- */
+  --map-bg: #0b0e13;
+  --map-grid: #1b212b;
+  --map-axis: #364152;
+  --map-ring: rgba(154, 164, 178, 0.28);
+  --map-car-body: #f0a43a;
+  --map-car-wheel: #49566a;
+  --map-car-stroke: #0b0e13;
+  --map-trail-rgb: 76, 194, 214;
+
+  /* ---- 字体与排版 ---- */
+  --font-sans: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 15px;
+  --text-lg: 19px;
+  --text-xl: 24px;
+
+  --leading-tight: 1.2;
+  --leading-normal: 1.45;
+
+  /* ---- 间距与布局 ---- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+
+  --grid-gap: 10px;
+  --page-pad: 10px;
+  --statusbar-h: 50px;
+  --radius: 4px;
+  --border-w: 1px;
+
+  /* ---- 动效 ---- */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --dur-press: 110ms;
+  --dur-state: 180ms;
+  --dur-panel: 240ms;
+
+  /* ---- Element Plus 对齐 ---- */
+  --el-color-primary: var(--accent-amber);
+  --el-bg-color: var(--bg-panel);
+  --el-bg-color-overlay: var(--bg-raised);
+  --el-text-color-primary: var(--text-primary);
+  --el-text-color-regular: var(--text-secondary);
+  --el-border-color: var(--line);
+  --el-border-color-light: var(--line);
+  --el-border-radius-base: var(--radius);
+  --el-font-family: var(--font-sans);
+}
+
+[data-theme='light'] {
+  --bg-canvas: #eef2f6;
+  --bg-panel: #ffffff;
+  --bg-raised: #f6f8fb;
+  --bg-elevated: rgba(255, 255, 255, 0.92);
+  --line: #d6dee8;
+  --line-strong: #b4c0cf;
+
+  --text-primary: #141b24;
+  --text-secondary: #4a5565;
+  --text-muted: #707d8f;
+
+  --accent-amber: #c26d0a;
+  --signal-cyan: #0b7b94;
+  --ok: #15803d;
+  --danger: #dc2626;
+  --on-danger: #ffffff;
+
+  --armed-glow: rgba(194, 109, 10, 0.16);
+  --danger-glow: rgba(220, 38, 38, 0.22);
+  --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.06);
+
+  --map-bg: #f8fafc;
+  --map-grid: #e4ebf2;
+  --map-axis: #9aa8ba;
+  --map-ring: rgba(74, 85, 101, 0.28);
+  --map-car-body: #d97706;
+  --map-car-wheel: #334155;
+  --map-car-stroke: #ffffff;
+  --map-trail-rgb: 11, 123, 148;
+
+  --el-color-primary: var(--signal-cyan);
+  --el-bg-color: var(--bg-panel);
+  --el-bg-color-overlay: var(--bg-panel);
+  --el-text-color-primary: var(--text-primary);
+  --el-text-color-regular: var(--text-secondary);
+  --el-border-color: var(--line);
+  --el-border-color-light: var(--line);
+}
+
+[data-theme='hud'] {
+  --bg-canvas: #05080d;
+  --bg-panel: #0a1019;
+  --bg-raised: #101926;
+  --bg-elevated: rgba(10, 16, 25, 0.9);
+  --line: #1c2d42;
+  --line-strong: #2c4666;
+
+  --text-primary: #e8f4ff;
+  --text-secondary: #8fb0cf;
+  --text-muted: #567391;
+
+  --accent-amber: #fbbf24;
+  --signal-cyan: #22d3ee;
+  --ok: #34d399;
+  --danger: #f43f5e;
+  --on-danger: #05080d;
+
+  --armed-glow: rgba(251, 191, 36, 0.3);
+  --danger-glow: rgba(244, 63, 94, 0.35);
+  --shadow-panel: inset 0 1px 0 rgba(34, 211, 238, 0.08);
+
+  --map-bg: #03060a;
+  --map-grid: #0f1c2c;
+  --map-axis: #264261;
+  --map-ring: rgba(34, 211, 238, 0.28);
+  --map-car-body: #fbbf24;
+  --map-car-wheel: #38bdf8;
+  --map-car-stroke: #03060a;
+  --map-trail-rgb: 34, 211, 238;
+
+  --el-color-primary: var(--signal-cyan);
+  --el-bg-color: var(--bg-panel);
+  --el-bg-color-overlay: var(--bg-raised);
+  --el-text-color-primary: var(--text-primary);
+  --el-text-color-regular: var(--text-secondary);
+  --el-border-color: var(--line);
+  --el-border-color-light: var(--line);
+}
+
+html.dark {
+  color-scheme: dark;
+}
+
+html:not(.dark) {
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+  -webkit-font-smoothing: antialiased;
+  transition: background-color var(--dur-state) var(--ease-out),
+    color var(--dur-state) var(--ease-out);
+}
+
+.tabular,
+dd,
+td.mono,
+.metric {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

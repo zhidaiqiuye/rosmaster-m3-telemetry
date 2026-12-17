@@ -1,0 +1,490 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import StatusBar from '@/components/StatusBar.vue'
+import FleetStrip from '@/components/FleetStrip.vue'
+import FleetManagerDrawer from '@/components/FleetManagerDrawer.vue'
+import OdometryMap from '@/components/OdometryMap.vue'
+import SpeedChart from '@/components/SpeedChart.vue'
+import CameraPanel from '@/components/CameraPanel.vue'
+import BatteryPanel from '@/components/BatteryPanel.vue'
+import PosePanel from '@/components/PosePanel.vue'
+import TopicTable from '@/components/TopicTable.vue'
+import TeleopPanel from '@/components/TeleopPanel.vue'
+import { useRosBridge } from '@/composables/useRosBridge'
+import { useTeleop, type TeleopDirection } from '@/composables/useTeleop'
+import { TOPICS, type ControlScope, type RobotConfig, type SyncMissionRequest, type TeleopGearKey } from '@/config/topics'
+
+const bridge = useRosBridge()
+const {
+  profile,
+  connection,
+  fleetSettings,
+  mission,
+  controlScope,
+  groupRobotIds,
+  targetRobotIds,
+  targetLockedByOther,
+  targetDeadmanTriggered,
+  targetSummaryName,
+  clientCount,
+  controlNotice,
+  robotList,
+  activeRobotId,
+  activeRobot,
+  onlineCount,
+  mapRobots,
+  topics,
+  topicList,
+  now,
+  battery,
+  odom,
+  distance,
+  camera,
+  speedHistory,
+  activeControl,
+  isConnected,
+  rxHz,
+  healthOf,
+  selectRobot,
+  setControlScope,
+  toggleGroupRobot,
+  selectAllGroupRobots,
+  start,
+  stopAll,
+  publishTwist,
+  acquireTeleop,
+  releaseTeleop,
+  startSyncMission,
+  stopSyncMission,
+  setActiveCameraEnabled,
+  addRobot,
+  updateRobot,
+  deleteRobot,
+  updateSettings,
+  clearTrail,
+  setGatewayOrigin
+} = bridge
+
+const mapExpanded = ref(false)
+const cameraOpen = ref(false)
+const topicsDrawerOpen = ref(false)
+const fleetDrawerOpen = ref(false)
+
+const lockedByOther = computed(() => targetLockedByOther.value || mission.active)
+
+const teleop = useTeleop({
+  connected: () => isConnected.value && targetRobotIds.value.length > 0,
+  lockedByOther: () => lockedByOther.value,
+  publish: publishTwist,
+  onAcquire: acquireTeleop,
+  onRelease: releaseTeleop
+})
+
+const topicTotal = computed(() => topicList.value.length)
+const topicLive = computed(
+  () => topicList.value.filter((t) => healthOf(t.key) === 'live').length
+)
+const topicHasIssue = computed(() =>
+  topicList.value.some((t) => {
+    const h = healthOf(t.key)
+    if (t.key === TOPICS.camera.key) return false
+    return h === 'stale' || h === 'missing'
+  })
+)
+
+watch(lockedByOther, (locked) => {
+  if (locked && teleop.state.armed) {
+    teleop.forceDisarm('遥控控制权正被另一窗口占用')
+  }
+})
+
+watch(
+  () => targetDeadmanTriggered.value,
+  (triggered) => {
+    if (triggered && teleop.state.armed) {
+      teleop.forceDisarm('控制心跳超时（>500ms），后端已自动触发零速保护')
+    }
+  }
+)
+
+watch(
+  () => activeControl.value.holderId,
+  (holderId, prevHolderId) => {
+    if (controlScope.value === 'single' && prevHolderId && holderId === null && teleop.state.armed) {
+      teleop.forceDisarm()
+    }
+  }
+)
+
+watch(cameraOpen, (open) => {
+  void setActiveCameraEnabled(open)
+})
+
+watch(activeRobotId, (nextId, prevId) => {
+  if (cameraOpen.value && prevId && nextId && prevId !== nextId) {
+    void setActiveCameraEnabled(true)
+  }
+})
+
+function onSelectRobot(robotId: string): void {
+  if (controlScope.value === 'single' && teleop.state.armed) {
+    teleop.forceDisarm()
+  }
+  selectRobot(robotId)
+}
+
+function onChangeScope(scope: ControlScope): void {
+  if (teleop.state.armed) {
+    teleop.forceDisarm()
+  }
+  setControlScope(scope)
+}
+
+function onToggleGroupRobot(robotId: string): void {
+  if (teleop.state.armed) {
+    teleop.forceDisarm()
+  }
+  toggleGroupRobot(robotId)
+}
+
+async function onStartMission(req: SyncMissionRequest): Promise<void> {
+  if (teleop.state.armed) {
+    teleop.forceDisarm()
+    releaseTeleop()
+  }
+  try {
+    const msg = await startSyncMission(req)
+    ElMessage.success(msg)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '启动同步发车失败')
+  }
+}
+
+async function onStopMission(): Promise<void> {
+  try {
+    await stopSyncMission()
+    ElMessage.warning('已中止车队同步发车')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '中止任务失败')
+  }
+}
+
+function onGear(key: string): void {
+  teleop.setGear(key as TeleopGearKey)
+}
+
+function onPress(direction: TeleopDirection): void {
+  teleop.press(direction)
+}
+
+function onRelease(direction: TeleopDirection): void {
+  teleop.release(direction)
+}
+
+async function onChangeHz(hz: number): Promise<void> {
+  try {
+    await updateSettings({ cmdLoopHz: hz })
+    ElMessage.success(`控制输出频率已切换至 ${hz} Hz`)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '切换频率失败')
+  }
+}
+
+async function onClearTrail(all: boolean): Promise<void> {
+  try {
+    await clearTrail(all)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '清除轨迹失败')
+  }
+}
+
+async function onAddRobot(payload: Omit<RobotConfig, 'id'>): Promise<void> {
+  await addRobot(payload)
+}
+
+async function onUpdateRobot(robotId: string, config: RobotConfig): Promise<void> {
+  await updateRobot(robotId, config)
+}
+
+async function onDeleteRobot(robotId: string): Promise<void> {
+  await deleteRobot(robotId)
+}
+
+onMounted(() => start())
+</script>
+
+<template>
+  <div class="cockpit">
+    <StatusBar
+      :connection="connection"
+      :connected="isConnected"
+      :online-count="onlineCount"
+      :total-count="robotList.length"
+      :client-count="clientCount"
+      :active-name="activeRobot?.config.name ?? ''"
+      :active-error="activeRobot?.status.lastError ?? null"
+      :rx-hz="rxHz"
+      :now="now"
+      :armed="teleop.state.armed"
+      :driving="teleop.anyPressed.value"
+      :topic-live="topicLive"
+      :topic-total="topicTotal"
+      :topic-has-issue="topicHasIssue"
+      :camera-open="cameraOpen"
+      :camera-has-frame="camera.src !== null"
+      :camera-fps="camera.fps"
+      :stop-all-action="stopAll"
+      @toggle-topics="topicsDrawerOpen = !topicsDrawerOpen"
+      @toggle-camera="cameraOpen = !cameraOpen"
+      @open-fleet="fleetDrawerOpen = true"
+    />
+
+    <FleetStrip
+      :robots="robotList"
+      :active-id="activeRobotId"
+      :control-scope="controlScope"
+      :group-robot-ids="groupRobotIds"
+      :cmd-loop-hz="fleetSettings.cmdLoopHz"
+      :connected="isConnected"
+      @select="onSelectRobot"
+      @change-scope="onChangeScope"
+      @toggle-group="onToggleGroupRobot"
+      @select-all-group="selectAllGroupRobots"
+      @open-manager="fleetDrawerOpen = true"
+      @change-hz="onChangeHz"
+    />
+
+    <main class="workspace">
+      <section class="workspace__main">
+        <div class="main__map" :class="{ 'main__map--expanded': mapExpanded }">
+          <OdometryMap
+            :robots="mapRobots"
+            :connected="isConnected"
+            :expanded="mapExpanded"
+            @clear-trail="onClearTrail"
+            @toggle-expand="mapExpanded = !mapExpanded"
+          >
+            <template #overlay>
+              <CameraPanel
+                v-if="cameraOpen"
+                :src="camera.src"
+                :format="camera.format"
+                :fps="camera.fps"
+                :received-at="camera.receivedAt"
+                :now="now"
+                :connected="isConnected"
+                :health="healthOf(TOPICS.camera.key)"
+                :topic-name="topics[TOPICS.camera.key]?.name ?? TOPICS.camera.name"
+                @close="cameraOpen = false"
+              />
+            </template>
+          </OdometryMap>
+        </div>
+
+        <div v-if="!mapExpanded" class="main__chart">
+          <SpeedChart :samples="speedHistory" :connected="isConnected" />
+        </div>
+      </section>
+
+      <aside class="workspace__side">
+        <TeleopPanel
+          :state="teleop.state"
+          :target-name="targetSummaryName"
+          :target-color="activeRobot?.config.color ?? '#4CC2D6'"
+          :target-ids="targetRobotIds"
+          :mission="mission"
+          :connected="isConnected && targetRobotIds.length > 0"
+          :locked-by-other="lockedByOther"
+          :notice="controlNotice"
+          :any-pressed="teleop.anyPressed.value"
+          :gear-label="teleop.gear.value.label"
+          :gear-linear="teleop.gear.value.linear"
+          :gear-angular="teleop.gear.value.angular"
+          @arm="teleop.setArmed"
+          @gear="onGear"
+          @press="onPress"
+          @release="onRelease"
+          @analog="(vxr, vyr) => teleop.setAnalogVector(vxr, vyr)"
+          @analog-end="teleop.clearAnalogVector"
+          @halt="teleop.halt"
+          @start-mission="onStartMission"
+          @stop-mission="onStopMission"
+        />
+
+        <PosePanel
+          :x="odom.x"
+          :y="odom.y"
+          :yaw="odom.yaw"
+          :vx="odom.vx"
+          :vy="odom.vy"
+          :wz="odom.wz"
+          :distance="distance"
+          :source="odom.source"
+          :received-at="odom.receivedAt"
+          :now="now"
+          :health="healthOf(TOPICS.odom.key)"
+        />
+
+        <BatteryPanel
+          :voltage="battery.voltage"
+          :received-at="battery.receivedAt"
+          :now="now"
+          :connected="isConnected"
+          :health="healthOf(TOPICS.battery.key)"
+        />
+      </aside>
+    </main>
+
+    <!-- 多车车队管理抽屉 -->
+    <FleetManagerDrawer
+      :open="fleetDrawerOpen"
+      :robots="robotList"
+      :gateway-origin="profile.gatewayOrigin"
+      @close="fleetDrawerOpen = false"
+      @add="onAddRobot"
+      @update="onUpdateRobot"
+      @delete="onDeleteRobot"
+      @set-origin="setGatewayOrigin"
+    />
+
+    <!-- 话题诊断右侧滑出抽屉 -->
+    <div v-if="topicsDrawerOpen" class="drawer-backdrop" @click.self="topicsDrawerOpen = false">
+      <div class="drawer" role="dialog" aria-label="ROS 话题诊断状态">
+        <header class="drawer__head">
+          <h2>ROS 话题诊断 · {{ activeRobot?.config.name ?? '' }}</h2>
+          <button type="button" class="drawer__close" @click="topicsDrawerOpen = false">
+            关闭
+          </button>
+        </header>
+        <div class="drawer__body">
+          <TopicTable :topics="topicList" :now="now" :health-of="healthOf" />
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.cockpit {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--surface-page);
+}
+
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 396px;
+  gap: var(--grid-gap);
+  padding: var(--page-pad);
+}
+
+.workspace__main {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--grid-gap);
+}
+
+.main__map {
+  flex: 1.9;
+  min-height: 0;
+}
+
+.main__map--expanded {
+  flex: 1;
+}
+
+.main__chart {
+  flex: 1;
+  min-height: 180px;
+}
+
+.workspace__side {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--grid-gap);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.drawer {
+  width: min(560px, 92vw);
+  height: 100%;
+  background: var(--surface-page);
+  border-left: var(--border-w) solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-panel);
+  border-bottom: var(--border-w) solid var(--border-subtle);
+}
+
+.drawer__head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.drawer__close {
+  height: 28px;
+  padding: 0 var(--space-3);
+  border: var(--border-w) solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-inset);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.drawer__body {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-3);
+}
+
+@media (max-width: 1199px) {
+  .cockpit {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: visible;
+  }
+
+  .main__map {
+    min-height: 360px;
+  }
+
+  .main__chart {
+    min-height: 240px;
+  }
+
+  .workspace__side {
+    overflow: visible;
+  }
+}
+</style>

@@ -1,109 +1,86 @@
-# ROSMASTER-M3 实时数据监控
+# ROSMASTER-M3 多车控制台 (`m3-ros-console`)
 
-```
-小车 (192.168.8.88)                          电脑 (192.168.8.200)
-ROS2 话题 ──> car_bridge.py ──UDP:9000──> [docker] backend (FastAPI)
-                                                   │ WebSocket /ws
-                                          [docker] frontend (nginx :8080) ──> 浏览器
-```
+面向 Yahboom **ROSMASTER-M3** 麦轮底盘的多机 Web 控制台，采用 **FastAPI 轻量中转网关 + Vue 3 / TypeScript 一屏驾驶舱** 架构，支持同局域网下 **4~5 辆小车** 同时监测、单车聚焦遥控、多车编组同步控制与「车队一起出发」任务编排。
 
-## 目录
+## 核心特性
+
+- **多车管理与同屏 2D 地图**：
+  - 网页内自由增删改小车配置（名称、颜色、IP、端口、接入模式、初始摆放偏移 `X/Y/Yaw°` 与速度微调系数 `speedScale`），持久化至后端 `server/fleet_config.json`；
+  - 2D Canvas 实时同屏绘制全部在线小车（按颜色区分机身与渐变尾迹、车号标签、当前车同心距离环与速度矢量、动态比例尺 HUD）。
+- **麦轮全向遥控与同步编队**：
+  - 支持 **2D 全向虚拟摇杆** 与 **3×3 键盘格（`W/S` 前后、`Q/E` 横移、`A/D` 旋转）** 切换；
+  - 支持 **单车控制 / 多车同步编组** 与 **「一起出发」同步任务**（按速度、时长或目标里程整齐起步并自动停稳）；
+  - 安全保护：必须解锁（`ESC` 快捷锁定）、服务端独立 **20 / 50 / 100 Hz** 平滑斜坡下发、500ms 死手超时自动零速、顶部零弹窗 **全车急停（ALL STOP）**。
+- **双通道车端接入 + 无车 Mock**：
+  - **rosbridge 代理**：零车端脚本，连接车端 `rosbridge_server (:9090)`，启用 `TCP_NODELAY` 与无压缩模式、按需开关相机画中画、每 5 秒自动检测 `/cmd_vel` 串台冲突；
+  - **UDP 双向桥接**：通过 `car_bridge/car_bridge.py` 多车共享电脑 `UDP 9000` 端口（按 `--car-id` 分流），内置车端 500ms 看门狗与 `ROS_LOCALHOST_ONLY=1` DDS 隔离；
+  - **Mock 模拟器**：内置 20 Hz 麦轮运动学模拟器，无实体车即可完整测试多车轨迹与遥控。
+- **三套可扩展工作台主题**：暗黑调试台（默认）、浅色实验室、航电高对比，同步刷新 Element Plus、ECharts 速度曲线与 2D 地图配色。
+
+---
+
+## 目录结构
 
 | 路径 | 说明 |
 |---|---|
-| `car_bridge/car_bridge.py` | 小车端桥接节点（ROS2 / rclpy） |
-| `car_bridge/start_bridge.sh` | 小车端启动脚本 |
-| `car_bridge/fake_car.py` | 模拟小车，无需真车即可测试网站 |
-| `backend/` | 后端：UDP 接收 + WebSocket 推送 + REST 接口 |
-| `frontend/` | 前端：地图 + 数据表，nginx 托管并反向代理后端 |
-| `docker-compose.yml` | 一键启动前后端 |
+| `src/` | Vue 3 + TypeScript + Vite 前端驾驶舱 |
+| `server/` | FastAPI 多车中转后端（`FleetManager`、共享 UDP 复用、平滑控制循环、Pytest 测试） |
+| `car_bridge/` | 车端 ROS 2 (`rclpy`) 双向 UDP 桥接节点与启动脚本 |
+| `docker-compose.yml` | 一键部署前后端容器 |
 
-## 桥接程序读取的话题
+---
 
-来自亚博文档《底盘控制 / 01-ROS控制》《04-机器人状态估计》：
+## 快速开始
 
-| 话题 | 类型 | 用途 |
-|---|---|---|
-| `/odom` | nav_msgs/Odometry | EKF 融合里程计（轮式+IMU），需启动 `car_base.launch.py` |
-| `/odom_raw` | nav_msgs/Odometry | 轮式里程计，底层 `/YB_Node` 开机即发布 |
-| `/imu/data_raw` | sensor_msgs/Imu | IMU 加速度、角速度 |
-| `/battery` | std_msgs/Float32 | 电池电压 |
-| `/cmd_vel` | geometry_msgs/Twist | 当前速度指令 |
+### 1. 本地开发启动（默认内置 Mock 模式）
 
-有 `/odom` 时用它，1 秒内没收到就自动改用 `/odom_raw`。位置是相对开机点的里程计坐标，不是 GPS。
-
-## 1. 电脑端（Docker）
-
+**终端 1 — 启动本地后端：**
 ```powershell
-cd C:\Users\25174\Desktop\小车数据上传
+cd server
+pip install -r requirements.txt
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
+
+**终端 2 — 启动前端页面：**
+```powershell
+npm install
+npm run dev
+```
+浏览器打开 `http://localhost:5173`，点击顶部 **「车队管理」** 即可添加/编辑多辆小车。
+
+### 2. Docker 一键部署
 ```powershell
 docker compose up -d --build
 ```
-浏览器打开 http://localhost:8080 。
+浏览器访问 `http://localhost:8080`。
 
-Windows 防火墙需放行 UDP 9000 入站（管理员 PowerShell）：
+### 3. 车端连接说明（多车同局域网防串台）
+
+> **多车必看**：多台 ROSMASTER-M3 出厂默认 `ROS_DOMAIN_ID=30`，连入同一局域网会产生 DDS 串台导致个别车辆卡顿。建议在每台小车上启用本机 DDS 隔离（`export ROS_LOCALHOST_ONLY=1`），或为每台车分配独立的 `ROS_DOMAIN_ID`。
+
+- **方式 A — `rosbridge` 代理**：
+  ```bash
+  export ROS_LOCALHOST_ONLY=1
+  ros2 launch rosbridge_server rosbridge_websocket_launch.xml
+  ```
+- **方式 B — UDP 双向桥接**（多车共享电脑 UDP 9000 端口，需在 Windows 防火墙放行入站 UDP 9000）：
+  ```bash
+  # 小车 1
+  bash ~/car_bridge/start_bridge.sh <电脑IP> m3-01 9000 9001 20 auto
+  # 小车 2
+  bash ~/car_bridge/start_bridge.sh <电脑IP> m3-02 9000 9001 20 auto
+  ```
+
+---
+
+## 自动化测试
+
 ```powershell
-New-NetFirewallRule -DisplayName "car-telemetry UDP 9000" -Direction Inbound -Protocol UDP -LocalPort 9000 -Action Allow
+# 前端类型检查、Vitest 单元测试与构建
+npm run typecheck
+npm run test
+npm run build
+
+# 后端 Pytest 单元测试
+python -m pytest server/tests/test_server.py -v
 ```
-
-没有小车时可以用模拟数据测试：
-```powershell
-python car_bridge\fake_car.py --host 127.0.0.1
-```
-
-## 2. 小车端
-
-1. 电脑连上小车热点（文档默认热点 `ROSMASTER-M3`，密码 `12345678`），确认电脑 IP 是 `192.168.8.200`、能 ping 通 `192.168.8.88`。
-2. 把 `car_bridge` 文件夹拷到小车（用户名：树莓派5 `pi`，Orin `jetson`，RDK X5 `sunrise`；密码均为 `yahboom`）：
-   ```powershell
-   scp -r car_bridge jetson@192.168.8.88:~/
-   ```
-3. SSH 登录小车：
-   ```powershell
-   ssh jetson@192.168.8.88
-   ```
-   - 树莓派5 主板：ROS2 在 Docker 里。先在宿主机执行 `bringup_m3`，再 `exec_m3` 进入容器。容器需要能访问 `~/car_bridge`（挂载目录或用 `docker cp` 拷进去）。
-   - Orin / RDK X5：直接在终端运行。
-4. 确认底层代理已启动（开机默认启动，否则执行 `start_agent`），`ros2 topic list` 能看到 `/odom_raw`。
-5. 启动桥接：
-   ```bash
-   bash ~/car_bridge/start_bridge.sh 192.168.8.200 9000 20
-   ```
-   需要 EKF 融合里程计时，在前面加 `WITH_EKF=1`（会同时启动 `car_base.launch.py`）。
-
-### 开机自启（可选，Orin / RDK X5）
-
-```bash
-sudo tee /etc/systemd/system/car_bridge.service >/dev/null <<'EOF'
-[Unit]
-Description=ROSMASTER-M3 telemetry bridge
-After=network-online.target
-
-[Service]
-User=jetson
-ExecStart=/bin/bash -lc 'bash /home/jetson/car_bridge/start_bridge.sh 192.168.8.200 9000 20'
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo systemctl daemon-reload && sudo systemctl enable --now car_bridge
-```
-用户名不是 `jetson` 时修改 `User` 和路径。树莓派5 需要把启动命令放进 ROS 容器内执行。
-
-## 后端接口
-
-| 接口 | 说明 |
-|---|---|
-| `GET /api/health` | 是否在线、来源 IP、收包数 |
-| `GET /api/state` | 最新一帧数据 |
-| `GET /api/trail` | 历史轨迹点 |
-| `POST /api/trail/clear` | 清除轨迹 |
-| `WS /ws` | 实时推送 |
-
-## 排查
-
-- 页面显示"等待小车数据"：在电脑上执行 `docker compose logs backend`，再检查防火墙和小车端是否报 `send failed`。
-- 小车端没有数据：`ros2 topic hz /odom_raw` 确认话题有输出。

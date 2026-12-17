@@ -1,23 +1,28 @@
-name: car-telemetry
+name: m3-ros-console
 
 services:
   backend:
-    build: ./backend
-    container_name: car-backend
+    build: ./server
+    container_name: m3-console-backend
     restart: unless-stopped
     environment:
-      - UDP_PORT=9000
-      - PUSH_HZ=20
+      - UPSTREAM_SOURCE=${UPSTREAM_SOURCE:-mock}
+      - CAR_HOST=${CAR_HOST:-10.120.83.211}
+      - ROSBRIDGE_PORT=${ROSBRIDGE_PORT:-9090}
+      - UDP_PORT=${UDP_PORT:-9000}
+      - CAR_CMD_PORT=${CAR_CMD_PORT:-9001}
+      - PUSH_HZ=${PUSH_HZ:-20}
     ports:
-      - "9000:9000/udp"   # 接收小车数据（小车发往 192.168.8.200:9000）
-    expose:
-      - "8000"
+      - "8000:8000"
+      - "9000:9000/udp"
 
   frontend:
-    build: ./frontend
-    container_name: car-frontend
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: m3-console-frontend
     restart: unless-stopped
     depends_on:
       - backend
     ports:
-      - "8080:80"         # 浏览器访问 http://localhost:8080
+      - "8080:80"
