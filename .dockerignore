@@ -1,0 +1,23 @@
+# Dependencies & build outputs (avoid overwriting Linux node_modules with host binaries)
+node_modules/
+dist/
+*.tsbuildinfo
+*.local
+
+# Backend & car bridge (not needed by Dockerfile.frontend)
+server/
+car_bridge/
+
+# Git, docs, Docker metadata, caches & OS files
+.git/
+.gitignore
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+README.md
+docker-compose.yml
+Dockerfile*

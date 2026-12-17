@@ -837,6 +837,7 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                     open_timeout=4.0,
                     ping_interval=10.0,
                     compression=None,
+                    max_size=16 * 1024 * 1024,
                 ) as ws:
                     # 禁用 Nagle 算法，让小包 /cmd_vel 立刻发出而非等待 TCP 合并
                     raw_sock = getattr(ws.transport, "get_extra_info", lambda _k: None)("socket")

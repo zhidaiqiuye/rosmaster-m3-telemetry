@@ -12,9 +12,18 @@ services:
       - UDP_PORT=${UDP_PORT:-9000}
       - CAR_CMD_PORT=${CAR_CMD_PORT:-9001}
       - PUSH_HZ=${PUSH_HZ:-20}
+      - FLEET_CONFIG_PATH=${FLEET_CONFIG_PATH:-/app/data/fleet_config.json}
+    volumes:
+      - fleet_data:/app/data
     ports:
-      - "8000:8000"
-      - "9000:9000/udp"
+      - "${BACKEND_PORT:-8000}:8000"
+      - "${UDP_PORT:-9000}:${UDP_PORT:-9000}/udp"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   frontend:
     build:
@@ -23,6 +32,15 @@ services:
     container_name: m3-console-frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
-      - "8080:80"
+      - "${FRONTEND_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  fleet_data:

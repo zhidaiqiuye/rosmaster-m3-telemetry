@@ -20,7 +20,10 @@ from .state import ControlGuard, TelemetryStore, VelocitySmoother
 
 log = logging.getLogger("m3-server.fleet")
 
-DEFAULT_FLEET_FILE = Path(__file__).resolve().parents[1] / "fleet_config.json"
+DEFAULT_FLEET_FILE = Path(
+    os.getenv("FLEET_CONFIG_PATH")
+    or str(Path(__file__).resolve().parents[1] / "fleet_config.json")
+)
 
 
 class _SharedUdpProtocol(asyncio.DatagramProtocol):
@@ -606,6 +609,7 @@ class FleetManager:
             "robots": [s.config.model_dump() for s in self.sessions.values()],
         }
         try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self.config_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
             )
