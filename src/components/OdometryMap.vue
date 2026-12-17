@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import type { RobotStatusPayload, Waypoint } from '@/services/gatewayService'
 import type { MapRobotView } from '@/composables/useRosBridge'
 import { useTheme } from '@/composables/useTheme'
 import { niceGridStep, screenToWorld, worldToScreen, type MapView } from '@/utils/kinematics'
@@ -9,12 +10,16 @@ const CAR_WIDTH_M = 0.26
 const DISTANCE_RINGS_M = [0.5, 1.0, 2.0]
 
 const props = defineProps<{
+  status?: RobotStatusPayload
+  canNavigate: boolean
   robots: MapRobotView[]
   connected: boolean
   expanded?: boolean
 }>()
 
 const emit = defineEmits<{
+  (e: 'navigate', points: Waypoint[]): void
+  (e: 'cancel-navigation'): void
   (e: 'clear-trail', all: boolean): void
   (e: 'toggle-expand'): void
 }>()
@@ -56,6 +61,26 @@ let dragStart: [number, number] | null = null
 const activeRobot = computed(
   () => props.robots.find((r) => r.isActive) ?? props.robots[0] ?? null
 )
+
+const picking = ref(false)
+const draft = ref<Waypoint[]>([])
+const nav = computed(() => props.status?.navigation)
+const upload = computed(() => props.status?.upload)
+const ready = computed(() => props.connected && props.canNavigate && props.status?.online &&
+  !props.status?.control.holderId && !props.status?.cmdVelConflict && activeHasPose.value)
+function resetPick() {
+  picking.value = false
+  draft.value = []
+}
+
+function escapeGoal(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (nav.value?.active && nav.value.mine) emit('cancel-navigation')
+  resetPick()
+}
+function ms(value?: number | null) {
+  return value == null ? '—' : value.toFixed(1) + ' ms'
+}
 
 const anyPose = computed(() =>
   props.robots.some((r) => r.x !== null && r.y !== null && r.yaw !== null)
@@ -322,6 +347,38 @@ function drawFrame(): void {
   for (const r of ordered) {
     drawRobotBody(ctx, r, width, height)
   }
+  const points = nav.value?.active ? nav.value.points : draft.value
+  const current = nav.value?.active ? nav.value.index : 0
+  const robot = activeRobot.value
+  if (!points?.length || !robot || robot.x === null || robot.y === null) return
+  const screen = points.map(p => worldToScreen(p.x, p.y, view, width, height))
+  ctx.save()
+  ctx.strokeStyle = '#e99a23'
+  ctx.lineWidth = 2
+  ctx.setLineDash([6, 5])
+  ctx.beginPath()
+  ctx.moveTo(...worldToScreen(robot.x, robot.y, view, width, height))
+  for (let i = current; i < screen.length; i++) ctx.lineTo(...screen[i])
+  ctx.stroke()
+  ctx.setLineDash([])
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.font = 'bold 12px sans-serif'
+  screen.forEach(([x, y], i) => {
+    ctx.globalAlpha = i < current ? 0.45 : 1
+    ctx.fillStyle = i === screen.length - 1 ? '#24cab1' : '#ffc05b'
+    ctx.beginPath()
+    ctx.arc(x, y, 11, 0, 2 * Math.PI)
+    ctx.fill()
+    if (i === current) {
+      ctx.beginPath()
+      ctx.arc(x, y, 14, 0, 2 * Math.PI)
+      ctx.stroke()
+    }
+    ctx.fillStyle = '#142331'
+    ctx.fillText(String(i + 1), x, y)
+  })
+  ctx.restore()
 }
 
 function tick(): void {
@@ -330,6 +387,13 @@ function tick(): void {
 }
 
 function onPointerDown(event: PointerEvent): void {
+  if (event.button !== 0 || !event.isPrimary) return
+  if (picking.value && ready.value && canvasRef.value) {
+    const rect = canvasRef.value.getBoundingClientRect()
+    const [x, y] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top, view, rect.width, rect.height)
+    if (draft.value.length < 64) draft.value.push({ x, y })
+    return
+  }
   dragStart = [event.clientX, event.clientY]
   follow.value = false
   ;(event.currentTarget as HTMLElement)?.setPointerCapture?.(event.pointerId)
@@ -366,7 +430,10 @@ function recenterOrigin(): void {
   view.oy = 0
 }
 
+watch([() => activeRobot.value?.id, ready, () => nav.value?.active], resetPick)
+
 onMounted(() => {
+  window.addEventListener('keydown', escapeGoal)
   samplePalette()
   resizeCanvas()
   if (wrapRef.value) {
@@ -378,6 +445,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (rafId !== null) cancelAnimationFrame(rafId)
+  window.removeEventListener('keydown', escapeGoal)
   resizeObserver?.disconnect()
 })
 </script>
@@ -417,10 +485,39 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <div class="navigation">
+      <template v-if="nav?.active">
+        <button class="tool-btn stop" @click="emit('cancel-navigation')">取消导航</button>
+        <span>{{ nav.message }} · 本段剩余 {{ nav.remaining?.toFixed(2) }} m</span>
+      </template>
+      <template v-else-if="picking">
+        <button class="tool-btn" @click="resetPick">取消选点</button>
+        <template v-if="draft.length">
+          <span>{{ draft.length }} 个点{{ draft.length === 64 ? '（已满）' : '' }} · 绿色为终点</span>
+          <button class="tool-btn" @click="draft.pop()">撤销上一点</button>
+          <button class="tool-btn go" :disabled="!ready" @click="emit('navigate', draft)">开始导航</button>
+        </template>
+        <span v-else>依次点击地图添加途经点和终点</span>
+      </template>
+      <template v-else>
+        <button class="tool-btn go" :disabled="!ready" @click="picking = true">地图选点</button>
+        <span v-if="nav">{{ nav.message }}</span>
+        <span v-else-if="!ready">需单车在线、定位有效且遥控锁定</span>
+      </template>
+      <span v-if="ready || nav?.active" class="warning">全向平移 · 无避障</span>
+      <div class="quality" v-if="status?.online && status.upstreamSource !== 'mock' && upload"
+           :title="upload.warning || '请同步车端与平台时钟。均值取最近 100 个有效样本，丢帧率按序号累计。'">
+        上传时延 {{ ms(upload.latencyMs) }} · 均值 {{ ms(upload.meanMs) }} ·
+        丢帧率 {{ upload.lossPct == null ? '—（无序号）' : upload.lossPct.toFixed(2) + '% (' + upload.lost + '/' + upload.expected + ')' }}
+        <span v-if="upload.warning" class="warning">{{ upload.warning }}</span>
+      </div>
+      <span v-else class="quality">{{ status?.upstreamSource === 'mock' ? '模拟车' : '离线' }} · 上传时延 — · 丢帧率 —</span>
+    </div>
     <div ref="wrapRef" class="stage">
       <canvas
         ref="canvasRef"
         class="canvas"
+        :class="{ picking }"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
@@ -530,6 +627,22 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
+.navigation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  padding: 5px var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  border-bottom: var(--border-w) solid var(--border-subtle);
+}
+.quality { margin-left: auto; font-variant-numeric: tabular-nums; }
+.warning { color: var(--warning, #ce8716); }
+.tool-btn.go:not(:disabled) { background: #087974; color: white; }
+.tool-btn.stop { background: #bd343c; color: white; }
+.tool-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.canvas.picking { cursor: crosshair; }
 .stage {
   position: relative;
   flex: 1;

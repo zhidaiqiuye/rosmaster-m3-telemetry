@@ -400,7 +400,23 @@ def create_app(
                 if session is None:
                     continue
 
-                if msg.type == "teleop_acquire":
+                if msg.type == "nav_pulse":
+                    if session.navigating and session.goal.owner == client_id:
+                        session.goal.pulse = time.monotonic()
+                elif msg.type == "navigate":
+                    if not msg.robotId:
+                        continue
+                    if msg.points:
+                        points = [point.model_dump() for point in msg.points]
+                    elif msg.x is not None and msg.y is not None:
+                        points = [dict(x=msg.x, y=msg.y)]
+                    else:
+                        continue
+                    ok, reason = session.navigate(client_id, points)
+                    await ws.send_json({"kind": "control_ack", "action": "navigate",
+                                        "robotId": msg.robotId, "ok": ok, "message": reason,
+                                        "status": session.status_payload(client_id)})
+                elif msg.type == "teleop_acquire":
                     ok, reason = session.guard.acquire(client_id)
                     await ws.send_text(
                         json.dumps(

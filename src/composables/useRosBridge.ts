@@ -298,6 +298,11 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
       })
     )
     cleanups.push(svc.onMessage((msg) => applyGatewayMessage(msg)))
+    const heartbeat = setInterval(() => {
+      const nav = activeRobot.value?.status.navigation
+      if (isConnected.value && nav?.active && nav.mine) svc.navPulse(activeRobotId.value)
+    }, 125)
+    cleanups.push(() => clearInterval(heartbeat))
     svc.connect()
   }
 
@@ -419,6 +424,9 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
       gatewayService.releaseTeleop(activeRobotId.value)
     }
     controlNotice.value = null
+    if (activeRobot.value?.status.navigation?.mine && activeRobot.value.status.navigation.active) {
+      cancelNavigation()
+    }
     activeRobotId.value = robotId
   }
 
@@ -481,6 +489,16 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
       return
     }
     gatewayService.publishCmdVel(targetRobotIds.value[0], vx, vy, wz)
+  }
+
+  function navigate(points: import('@/services/gatewayService').Waypoint[]): void {
+    if (!isConnected.value || !activeRobotId.value) return
+    controlNotice.value = null
+    gatewayService?.navigate(activeRobotId.value, points)
+  }
+
+  function cancelNavigation(): void {
+    if (isConnected.value && activeRobotId.value) gatewayService?.sendHalt(activeRobotId.value)
   }
 
   async function startSyncMission(req: SyncMissionRequest): Promise<string> {
@@ -618,6 +636,8 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     publishTwist,
     acquireTeleop,
     releaseTeleop,
+    navigate,
+    cancelNavigation,
     startSyncMission,
     stopSyncMission,
     setActiveCameraEnabled,

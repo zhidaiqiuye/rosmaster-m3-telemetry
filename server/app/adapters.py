@@ -177,10 +177,9 @@ class UdpBridgeAdapter(BaseAdapter):
         super().__init__(store, config)
         self._transport: Optional[asyncio.DatagramTransport] = None
         self._send_sock: Optional[socket.socket] = None
-        self._last_sender_ip: Optional[str] = None
-        self._last_cmd_port: int = config.carCmdPort
 
     def handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        received = time.time()
         try:
             pkt = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -188,13 +187,12 @@ class UdpBridgeAdapter(BaseAdapter):
         if not isinstance(pkt, dict) or pkt.get("type") != "car_state":
             return
 
+        if not self.store.upload.record(pkt.get("t"), received, pkt.get("seq")):
+            return
         sender_ip = addr[0]
-        self._last_sender_ip = sender_ip
-        if isinstance(pkt.get("cmd_port"), int) and 1 <= pkt["cmd_port"] <= 65535:
-            self._last_cmd_port = pkt["cmd_port"]
 
         pose = pkt.get("pose")
-        if isinstance(pose, dict) and "x" in pose and "y" in pose:
+        if isinstance(pose, dict) and pkt.get("pose_age", 0) < 0.35 and "x" in pose and "y" in pose:
             source = str(pkt.get("source") or "odom_raw")
             topic_name = "/odom" if source == "odom" else "/odom_raw"
             self.store.update_odom(
@@ -263,14 +261,15 @@ class UdpBridgeAdapter(BaseAdapter):
     async def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
         if self._send_sock is None:
             return
-        target_ip = self._last_sender_ip or self.config.carHost
+        # Docker Desktop may rewrite the source to its gateway. Use the configured endpoint.
+        target_ip = self.config.carHost
         if not target_ip:
             return
         payload = json.dumps(
             {"type": "cmd_vel", "vx": float(vx), "vy": float(vy), "wz": float(wz), "t": time.time()}
         ).encode("utf-8")
         try:
-            self._send_sock.sendto(payload, (target_ip, self._last_cmd_port))
+            self._send_sock.sendto(payload, (target_ip, self.config.carCmdPort))
         except OSError as exc:
             self.last_error = f"UDP 下发失败: {exc}"
 
@@ -405,7 +404,7 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             except Exception:
                 break
 
-    def _handle_publish(self, topic: str, msg: dict[str, Any]) -> None:
+    def _handle_publish(self, topic: str, msg: dict[str, Any], received=None) -> None:
         sender = self.config.carHost
         if topic == "/battery":
             val = msg.get("data")
@@ -417,8 +416,17 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 self._last_ekf_odom = now
             elif now - self._last_ekf_odom < 1.0:
                 return  # /odom 活跃时优先使用 /odom
+            header = msg.get("header") or {}
+            stamp = header.get("stamp") or {}
+            seconds = stamp.get("sec", stamp.get("secs", 0))
+            nanos = stamp.get("nanosec", stamp.get("nsecs", 0))
+            sent = seconds + nanos / 1e9 if seconds else None
+            if not self.store.upload.record(sent, received or time.time(), header.get("seq"), topic):
+                return
             pose = (msg.get("pose") or {}).get("pose") or {}
             pos = pose.get("position") or {}
+            if "x" not in pos or "y" not in pos:
+                return
             ori = pose.get("orientation") or {}
             twist = (msg.get("twist") or {}).get("twist") or {}
             lin = twist.get("linear") or {}
@@ -536,12 +544,13 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                     self._probe_task = asyncio.create_task(self._periodic_conflict_probe())
                     async for raw in ws:
                         try:
+                            received = time.time()
                             pkt = json.loads(raw)
                         except json.JSONDecodeError:
                             continue
                         op = pkt.get("op")
                         if op == "publish":
-                            self._handle_publish(str(pkt.get("topic", "")), pkt.get("msg") or {})
+                            self._handle_publish(str(pkt.get("topic", "")), pkt.get("msg") or {}, received)
                         elif op == "service_response":
                             await self._handle_service_response(pkt)
             except asyncio.CancelledError:

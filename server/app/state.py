@@ -7,6 +7,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .upload import UploadStats
+
 TRAIL_MAX_POINTS = 3000
 SPEED_HISTORY_LIMIT = 120
 TRAIL_MIN_DELTA_M = 0.01
@@ -70,6 +72,8 @@ class TelemetryStore:
         trail_maxlen: int = TRAIL_MAX_POINTS,
         speed_maxlen: int = SPEED_HISTORY_LIMIT,
     ) -> None:
+        self.upload = UploadStats()
+        self.odom_at = None
         self._clock = clock
         self._wall_ms = wall_ms
         self.trail: deque[list[float]] = deque(maxlen=trail_maxlen)
@@ -135,6 +139,8 @@ class TelemetryStore:
         self.sender = None
         self.distance = 0.0
         self._last_xy = None
+        self.upload = UploadStats()
+        self.odom_at = None
         self.odom = {
             "x": None,
             "y": None,
@@ -219,6 +225,9 @@ class TelemetryStore:
         sender: Optional[str] = None,
     ) -> None:
         ts = self._wall_ms()
+        if not all(math.isfinite(v) for v in (x, y, yaw, vx, vy, wz)):
+            return
+        self.odom_at = self._clock()
         self.odom = {
             "x": x,
             "y": y,

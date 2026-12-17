@@ -262,3 +262,146 @@ def test_group_teleop_atomic_lock_and_sync_mission() -> None:
         assert mission_after["active"] is False
         assert app.state.runtime.fleet.get("m3-01").guard.holder_id is None
         assert app.state.runtime.fleet.get(r2).guard.holder_id is None
+
+
+
+def test_upload_gaps_duplicates_late_and_restart():
+    from app.upload import UploadStats
+
+    stats = UploadStats()
+    assert stats.record(10, 10.015, 8)
+    assert stats.record(11, 11.025, 11)
+    assert stats.snapshot()["lossPct"] == 50
+    assert stats.snapshot()["meanMs"] == 20
+    assert not stats.record(10.5, 11.1, 9)
+    assert not stats.record(10.5, 11.2, 9)
+    assert stats.snapshot()["lossPct"] == 25
+    assert stats.snapshot()["latencyMs"] == 25
+    assert stats.record(12, 11.9, 1)
+    assert stats.snapshot()["expected"] == 1
+    assert stats.snapshot()["latencyMs"] is None
+    assert stats.snapshot()["warning"]
+
+
+def test_shared_udp_rejects_unknown_car_and_stale_pose():
+    import json
+    from app.fleet import SharedUdpAdapter, SharedUdpHub
+    from app.models import RobotConfig
+
+    hub = SharedUdpHub()
+    store = TelemetryStore()
+    cfg = RobotConfig(id="a", name="A", upstreamSource="udp_bridge")
+    hub._receivers[9000] = {"a": SharedUdpAdapter("a", hub, store, cfg)}
+
+    def send(car, seq, age):
+        packet = dict(type="car_state", car_id=car, seq=seq, t=100 + seq,
+                      pose=dict(x=seq, y=0), pose_age=age)
+        hub.dispatch(9000, json.dumps(packet).encode(), (cfg.carHost, 9001))
+
+    send("b", 1, 0)
+    assert store.odom_at is None
+    send("a", 2, 0)
+    send("a", 4, 1)
+    assert store.odom["x"] == 2
+    assert store.upload.snapshot()["lost"] == 1
+    send("a", 3, 0)
+    assert store.odom["x"] == 2
+    assert store.upload.snapshot()["lost"] == 0
+
+
+def test_ros_stamp_without_sequence():
+    from app.adapters import RosbridgeUpstreamAdapter
+
+    store = TelemetryStore()
+    ros = RosbridgeUpstreamAdapter(store, ConnectionConfig(upstreamSource="rosbridge"))
+    ros._handle_publish("/odom", {"header": {"stamp": {"sec": 30, "nanosec": 500000000}},
+                                  "pose": {"pose": {"position": {"x": 1, "y": 0}}}}, 30.52)
+    assert store.upload.snapshot()["latencyMs"] == 20
+    assert store.upload.snapshot()["lossPct"] is None
+
+
+def test_udp_control_uses_vehicle_address_behind_docker():
+    import asyncio
+    from unittest.mock import Mock
+    from app.fleet import SharedUdpAdapter, SharedUdpHub
+    from app.models import RobotConfig
+
+    cfg = RobotConfig(id="a", name="A", upstreamSource="udp_bridge",
+                      carHost="192.0.2.20", carCmdPort=9001)
+    hub = SharedUdpHub()
+    hub.send_udp = Mock()
+    adapter = SharedUdpAdapter("a", hub, TelemetryStore(), cfg)
+    adapter.ingest_packet({"cmd_port": 9999}, ("172.18.0.1", 54321))
+    asyncio.run(adapter.send_cmd_vel(0, 0, 0))
+    assert hub.send_udp.call_args.args[1] == (cfg.carHost, 9001)
+
+
+def test_map_rotation_and_navigation_watchdog():
+    from app.models import RobotConfig
+    from app.navigation import PointGoal
+
+    cfg = RobotConfig(id="a", name="A", offsetX=1, offsetY=2, offsetYawDeg=90)
+    goal = PointGoal("client", [dict(x=1, y=3)], cfg, 0)
+    pose = dict(x=0, y=0, yaw=math.pi / 2, vx=0, vy=0, wz=0)
+    vx, vy, wz = goal.step(pose, 0)
+    assert abs(vx) < 1e-6 and vy < 0 and wz == 0
+    assert goal.step(pose, 0.51) == (0, 0, 0)
+    assert not goal.status["active"]
+
+
+def test_translate_through_waypoints_without_turning():
+    from app.models import RobotConfig
+    from app.navigation import PointGoal
+
+    cfg = RobotConfig(id="a", name="A")
+    points = [dict(x=0, y=0.6), dict(x=-0.6, y=0.6), dict(x=-0.6, y=-0.4)]
+    goal = PointGoal("client", points, cfg, 0)
+    car = MockCarAdapter(TelemetryStore(), ConnectionConfig())
+    smoother = VelocitySmoother()
+    visited = []
+    car.yaw = 0.4
+    for i in range(1000):
+        car.step(0.05)
+        goal.pulse = i * 0.05
+        previous = goal.index
+        cmd = goal.step(car.store.odom, goal.pulse)
+        if goal.index != previous:
+            visited.append(previous)
+            assert math.dist((car.x, car.y), goal.route[previous]) <= 0.05
+            assert math.hypot(*cmd[:2]) > 0
+        car.target_vx, car.target_vy, car.target_wz = smoother.step(cmd, 0.05)
+        assert car.target_wz == 0 and math.isclose(car.yaw, 0.4)
+        if not goal.status["active"]:
+            break
+    assert visited == [0, 1]
+    assert goal.status["message"] == "已到达并停车"
+    assert math.dist((car.x, car.y), goal.route[-1]) <= 0.05
+    assert cmd == (0, 0, 0)
+
+
+def test_navigation_arrival_exclusion_and_disconnect():
+    import time
+
+    app = create_app(ConnectionConfig(upstreamSource="mock"))
+    with TestClient(app) as client:
+        session = app.state.runtime.fleet.get("m3-01")
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json(dict(type="navigate", robotId="m3-01", points=[dict(x=0.07, y=0), dict(x=0.14, y=0.08)]))
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                ws.send_json(dict(type="nav_pulse", robotId="m3-01"))
+                time.sleep(0.08)
+                if session.goal and not session.navigating:
+                    break
+            assert session.goal.status["message"] == "已到达并停车"
+            assert math.dist((session.adapter.x, session.adapter.y), (0.14, 0.08)) <= 0.05
+            assert session.guard.holder_id is None
+            assert session.adapter.target_vx == session.adapter.target_vy == 0
+            ws.send_json(dict(type="navigate", robotId="m3-01", x=1, y=1))
+            time.sleep(0.2)
+            assert session.navigating
+            assert not session.guard.acquire("other")[0]
+        time.sleep(0.2)
+        assert not session.navigating
+        assert session.guard.holder_id is None
+        assert session.adapter.target_vx == session.adapter.target_vy == 0

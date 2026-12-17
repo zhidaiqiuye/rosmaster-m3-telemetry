@@ -69,7 +69,13 @@ class SyncMissionRequest(BaseModel):
     distanceM: Optional[float] = Field(default=None, gt=0.0, le=50.0)
 
 
+class Waypoint(BaseModel):
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
+
+
 class ClientControlMessage(BaseModel):
+    points: Optional[list[Waypoint]] = Field(default=None, min_length=1, max_length=64)
     type: Literal[
         "teleop_acquire",
         "teleop_release",
@@ -79,8 +85,12 @@ class ClientControlMessage(BaseModel):
         "group_cmd_vel",
         "halt",
         "halt_all",
+        "navigate",
+        "nav_pulse",
         "ping",
     ]
+    x: Optional[float] = Field(default=None, allow_inf_nan=False)
+    y: Optional[float] = Field(default=None, allow_inf_nan=False)
     robotId: Optional[str] = None
     robotIds: Optional[list[str]] = None
     vx: Optional[float] = 0.0

@@ -18,7 +18,27 @@ export interface ControlLeaseState {
   deadmanTriggered: boolean
 }
 
+export interface Waypoint { x: number; y: number }
+
 export interface RobotStatusPayload {
+  navigation?: {
+    points: Waypoint[]
+    index: number
+    active: boolean
+    mine: boolean
+    x: number
+    y: number
+    remaining: number | null
+    message: string
+  } | null
+  upload?: {
+    latencyMs: number | null
+    meanMs: number | null
+    lossPct: number | null
+    expected: number
+    lost: number
+    warning: string | null
+  }
   online: boolean
   sender: string | null
   rxCount: number
@@ -321,6 +341,14 @@ export class GatewayService {
 
   publishGroupCmdVel(robotIds: string[], vx: number, vy: number, wz: number): void {
     this.sendJson({ type: 'group_cmd_vel', robotIds, vx, vy, wz })
+  }
+
+  navigate(robotId: string, points: Waypoint[]): void {
+    this.sendJson({ type: 'navigate', robotId, points })
+  }
+
+  navPulse(robotId: string): void {
+    this.sendJson({ type: 'nav_pulse', robotId })
   }
 
   sendHalt(robotId: string): void {

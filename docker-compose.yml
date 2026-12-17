@@ -5,7 +5,10 @@ services:
     build: ./server
     container_name: m3-console-backend
     restart: unless-stopped
+    volumes:
+      - ./docker-fleet.local:/data
     environment:
+      - FLEET_CONFIG_PATH=/data/fleet_config.json
       - UPSTREAM_SOURCE=${UPSTREAM_SOURCE:-mock}
       - CAR_HOST=${CAR_HOST:-10.120.83.211}
       - ROSBRIDGE_PORT=${ROSBRIDGE_PORT:-9090}

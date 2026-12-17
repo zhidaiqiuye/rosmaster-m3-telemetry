@@ -160,6 +160,8 @@ class CarBidirectionalBridge(Node):
                 continue
             if not isinstance(pkt, dict) or pkt.get("type") != "cmd_vel":
                 continue
+            if pkt.get("car_id") and pkt["car_id"] != self.car_id:
+                continue
             vx = float(pkt.get("vx", 0.0))
             vy = float(pkt.get("vy", 0.0))
             wz = float(pkt.get("wz", 0.0))
@@ -217,6 +219,7 @@ class CarBidirectionalBridge(Node):
             "cmd_port": self.cmd_port,
             "source": source,
             "pose": pose,
+            "pose_age": max(0.0, time.time() - (self.odom if source == "odom" else self.odom_raw).time),
             "imu": self.imu,
             "battery": self.battery,
             "cmd": self.cmd,

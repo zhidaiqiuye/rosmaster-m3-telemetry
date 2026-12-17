@@ -55,6 +55,8 @@ const {
   publishTwist,
   acquireTeleop,
   releaseTeleop,
+  navigate,
+  cancelNavigation,
   startSyncMission,
   stopSyncMission,
   setActiveCameraEnabled,
@@ -260,6 +262,10 @@ onMounted(() => start())
         <div class="main__map" :class="{ 'main__map--expanded': mapExpanded }">
           <OdometryMap
             :robots="mapRobots"
+            :status="activeRobot?.status"
+            :can-navigate="controlScope === 'single' && !teleop.state.armed && !mission.active"
+            @navigate="navigate"
+            @cancel-navigation="cancelNavigation"
             :connected="isConnected"
             :expanded="mapExpanded"
             @clear-trail="onClearTrail"

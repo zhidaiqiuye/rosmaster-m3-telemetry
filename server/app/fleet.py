@@ -14,11 +14,12 @@ from uuid import uuid4
 
 from .adapters import BaseAdapter, MockCarAdapter, RosbridgeUpstreamAdapter, UdpBridgeAdapter
 from .models import FleetSettings, RobotConfig, RobotCreateRequest, SyncMissionRequest
+from .navigation import PointGoal
 from .state import ControlGuard, TelemetryStore, VelocitySmoother
 
 log = logging.getLogger("m3-server.fleet")
 
-DEFAULT_FLEET_FILE = Path(__file__).resolve().parents[1] / "fleet_config.json"
+DEFAULT_FLEET_FILE = Path(os.getenv("FLEET_CONFIG_PATH") or Path(__file__).resolve().parents[1] / "fleet_config.json")
 
 
 class _SharedUdpProtocol(asyncio.DatagramProtocol):
@@ -87,6 +88,7 @@ class SharedUdpHub:
         sock.sendto(payload, addr)
 
     def dispatch(self, port: int, data: bytes, addr: tuple[str, int]) -> None:
+        received = time.time()
         bucket = self._receivers.get(port)
         if not bucket:
             return
@@ -101,17 +103,15 @@ class SharedUdpHub:
         car_id = str(pkt.get("car_id") or "").strip()
 
         target: Optional[SharedUdpAdapter] = None
-        if car_id and car_id in bucket:
-            target = bucket[car_id]
+        if car_id:
+            target = bucket.get(car_id)
         else:
             for candidate in bucket.values():
                 if candidate.config.carHost == sender_ip:
                     target = candidate
                     break
-        if target is None and len(bucket) == 1:
-            target = next(iter(bucket.values()))
         if target is not None:
-            target.ingest_packet(pkt, addr)
+            target.ingest_packet(pkt, addr, received)
 
 
 class SharedUdpAdapter(BaseAdapter):
@@ -121,8 +121,6 @@ class SharedUdpAdapter(BaseAdapter):
         super().__init__(store, config.to_connection_config())
         self.robot_id = robot_id
         self.hub = hub
-        self._last_sender_ip: Optional[str] = None
-        self._last_cmd_port: int = config.carCmdPort
 
     async def start(self) -> None:
         self.store.set_topic_availability("camera", False, error="UDP 桥接模式不转发相机图像")
@@ -134,14 +132,13 @@ class SharedUdpAdapter(BaseAdapter):
         self.connected = False
         self.hub.unregister(self.config.udpPort, self.robot_id)
 
-    def ingest_packet(self, pkt: dict[str, Any], addr: tuple[str, int]) -> None:
+    def ingest_packet(self, pkt: dict[str, Any], addr: tuple[str, int], received=None) -> None:
+        if not self.store.upload.record(pkt.get("t"), received or time.time(), pkt.get("seq")):
+            return
         sender_ip = addr[0]
-        self._last_sender_ip = sender_ip
-        if isinstance(pkt.get("cmd_port"), int) and 1 <= pkt["cmd_port"] <= 65535:
-            self._last_cmd_port = pkt["cmd_port"]
 
         pose = pkt.get("pose")
-        if isinstance(pose, dict) and "x" in pose and "y" in pose:
+        if isinstance(pose, dict) and pkt.get("pose_age", 0) < 0.35 and "x" in pose and "y" in pose:
             source = str(pkt.get("source") or "odom_raw")
             topic_name = "/odom" if source == "odom" else "/odom_raw"
             self.store.update_odom(
@@ -181,7 +178,8 @@ class SharedUdpAdapter(BaseAdapter):
             )
 
     async def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
-        target_ip = self._last_sender_ip or self.config.carHost
+        # Docker Desktop may rewrite the source to its gateway. Use the configured endpoint.
+        target_ip = self.config.carHost
         if not target_ip:
             return
         payload = json.dumps(
@@ -195,7 +193,7 @@ class SharedUdpAdapter(BaseAdapter):
             }
         ).encode("utf-8")
         try:
-            self.hub.send_udp(payload, (target_ip, self._last_cmd_port))
+            self.hub.send_udp(payload, (target_ip, self.config.carCmdPort))
         except OSError as exc:
             self.last_error = f"UDP 下发失败: {exc}"
 
@@ -215,6 +213,7 @@ class RobotSession:
         self._get_hz = get_hz
         self._on_deadman = on_deadman
 
+        self.goal: Optional[PointGoal] = None
         self.store = TelemetryStore()
         self.guard = ControlGuard()
         self.smoother = VelocitySmoother()
@@ -262,6 +261,9 @@ class RobotSession:
             or new_config.udpPort != self.config.udpPort
             or new_config.carCmdPort != self.config.carCmdPort
         )
+        if self.navigating:
+            self.guard.force_halt()
+            await self.immediate_stop()
         self.config = new_config
         if not transport_changed:
             self.store.version += 1
@@ -272,7 +274,40 @@ class RobotSession:
         self.store.reset_for_source_change()
         await self.start()
 
+    @property
+    def navigating(self):
+        return self.goal is not None and self.goal.status["active"]
+
+    def navigation_error(self, now):
+        if not self.adapter or not self.adapter.connected or not self.config.enabled:
+            return "小车未连接"
+        if self.adapter.cmd_vel_conflict:
+            return "速度话题存在其他发布者"
+        if self.store.odom_at is None or now - self.store.odom_at > 0.35:
+            return "里程计数据超时"
+        return None
+
+    def navigate(self, client, points):
+        now = time.monotonic()
+        error = self.navigation_error(now)
+        if error:
+            return False, error
+        if self.guard.holder_id is not None:
+            return False, "车辆被占用，请先锁定遥控"
+        goal = PointGoal(client, points, self.config, now)
+        goal.step(self.store.odom, now)
+        if not goal.status["active"]:
+            return False, goal.status["message"]
+        self.guard.acquire("nav:" + client)
+        self.goal = goal
+        self.store.version += 1
+        return True, "已开始导航"
+
     async def immediate_stop(self) -> None:
+        self.store.version += 1
+        if self.navigating:
+            self.goal.finish("导航已取消")
+            self.guard.release("nav:" + self.goal.owner)
         self.smoother.reset_zero()
         self._zero_tail_remaining = 0
         if self.adapter is not None:
@@ -298,6 +333,20 @@ class RobotSession:
 
             if self.adapter is None:
                 continue
+
+            if self.navigating:
+                goal = self.goal
+                holder = "nav:" + goal.owner
+                error = self.navigation_error(now)
+                if error or self.guard.holder_id != holder:
+                    goal.finish(error or "控制权已释放")
+                else:
+                    velocity = goal.step(self.store.odom, now)
+                    self.guard.accept_cmd(holder, *velocity)
+                if not self.navigating:
+                    self.guard.release(holder)
+                    await self.immediate_stop()
+                    continue
 
             target = self.guard.active_target()
             prev = self.smoother.current
@@ -333,6 +382,8 @@ class RobotSession:
         return {
             **self.store.status_dict(),
             **adapter_info,
+            "navigation": {**self.goal.status, "mine": client_id == self.goal.owner} if self.goal else None,
+            "upload": self.store.upload.snapshot(),
             "enabled": self.config.enabled,
             "control": self.guard.status_for(client_id),
         }
@@ -678,7 +729,7 @@ class FleetManager:
     async def on_client_disconnect(self, client_id: str) -> list[str]:
         released_ids: list[str] = []
         for rid, session in self.sessions.items():
-            if session.guard.on_disconnect(client_id):
+            if (session.navigating and session.goal.owner == client_id) or session.guard.on_disconnect(client_id):
                 released_ids.append(rid)
                 await session.immediate_stop()
         return released_ids
