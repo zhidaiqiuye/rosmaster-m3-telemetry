@@ -106,6 +106,8 @@ ros2 launch m3_bringup bringup_camera.launch.py
 bash ~/car_bridge/start_bridge.sh <电脑IP> m3-01 9000 9001 20 auto
 # 小车 2
 bash ~/car_bridge/start_bridge.sh <电脑IP> m3-02 9000 9001 20 auto
+# 推荐：搭配 ~/fix_scan_stamp.py 与 Nav2 时直启（超低延迟、自动回传 nav2_ready / 到达状态，绕过 rosbridge 单线程瓶颈）
+python3 ~/car_bridge.py --car-id m3-03 --host <电脑IP> --port 9000 --cmd-port 9001 --rate 20 --pose odom --scan-topic /scan_sync --plan-topic /plan
 ```
 > 若小车使用 CycloneDDS（如 ROSMASTER-M3 Orin NX），请先设 `ISOLATE_DDS=0` 避免 `ROS_LOCALHOST_ONLY=1` 引起 `rmw handle is invalid`；如需多车隔离，按下方官方 `config_robot.py` 方案修改 `ROS_DOMAIN_ID`。
 
@@ -132,6 +134,11 @@ bash ~/car_bridge/start_bridge.sh <电脑IP> m3-02 9000 9001 20 auto
   - 解决办法：使用 **`bash ~/start_m3_nav2.sh`**（内置 `~/fix_scan_stamp.py` 自动校准），或在联网校时后按一下底盘扩展板 `RESET` 复位键让 STM32 重新同步时钟。
 - **雷达点云方向与实际相反**：
   - 在「车队管理」→ 编辑小车中调整 **「雷达安装偏角 (°)」**（如 `180` / `90` / `-90`）保存即可。
+- **遥控或 Nav2 行驶一卡一卡 / 速度很慢（`/joy_ctrl` 18 Hz 零速抢占）**：
+  - Yahboom 默认开机自启的 `joy_node` + `joy_ctrl`（`Joy_active=True`）即使完全不碰手柄，也会持续以约 **18 Hz** 向 `/cmd_vel` 广播 `Twist(0, 0, 0)`，每隔 ~54 ms 强行覆盖前端与 Nav2 的速度指令（工作台会显示红色 **`冲突`** 徽章）。
+  - 停掉手柄节点即可立刻恢复丝滑：`pkill -f "joy_ctrl|joy_node|joy_contoller_launch"`（已内置到 `~/start_m3_nav2.sh`）；如需恢复实体手柄，运行 `ros2 launch m3_bringup joy_contoller_launch.py` 或按手柄 `R1` 切换 `Joy_active`。
+- **Nav2 DWB 局部规划卡顿 / 麦轮侧移受限**：
+  - 确保 `M3_nav2_params.yaml` 中补齐 `velocity_smoother`（允许麦轮 `vy` 非 0），并将 `FollowPath` 采样数由 `20×20×40` 精简为 **`10×5×15`**、关闭 `debug_trajectory_details: False`、`controller_frequency: 15.0`、`min_y_velocity_threshold: 0.001`。
 
 ---
 

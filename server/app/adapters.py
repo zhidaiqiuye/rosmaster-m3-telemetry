@@ -123,9 +123,11 @@ def _ray_circle_hit(ox: float, oy: float, dx: float, dy: float, cx: float, cy: f
 
 log = logging.getLogger("m3-server.adapters")
 
+# 注意：Yahboom 默认自启的 joy_ctrl 在 Joy_active=True 时会以 ~18Hz 持续向 /cmd_vel 广播零速，
+# 必须视为真实冲突并报警提醒停用，不可列入白名单。
 BENIGN_CMD_VEL_PUBLISHERS = (
     "rosbridge",
-    "joy_ctrl",
+    "m3_console_bridge",
     "velocity_smoother",
     "behavior_server",
     "controller_server",
@@ -474,6 +476,16 @@ class UdpBridgeAdapter(BaseAdapter):
         if isinstance(plan, list):
             self.store.update_plan(plan, topic_name="/plan", sender=sender_ip)
 
+        if "nav2_ready" in pkt:
+            self.nav2_ready = bool(pkt["nav2_ready"])
+
+        nav2_action = pkt.get("nav2_action")
+        if isinstance(nav2_action, dict):
+            status = nav2_action.get("status")
+            if isinstance(status, int) and not isinstance(status, bool):
+                goal_id = nav2_action.get("goal_id")
+                self.store.update_nav2_action(str(goal_id or ""), status)
+
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self.store.set_topic_availability("camera", False, error="UDP 桥接模式不转发相机图像")
@@ -565,6 +577,7 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         self._send_lock = asyncio.Lock()
         self._advertised_cmd = False
         self._advertised_goal = False
+        self._last_cmd_sent_at: float = 0.0
         self._last_ekf_odom = 0.0
         self._camera_topic = "/camera/rgb/image_raw/compressed"
         self._camera_msg_type = "sensor_msgs/msg/CompressedImage"
@@ -649,16 +662,17 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         pose_mode = self.config.poseSource
         subs: list[tuple[str, str, int, int]] = [
             ("/battery", "std_msgs/msg/Float32", 1000, 1),
-            ("/scan", "sensor_msgs/msg/LaserScan", 100, 1),
-            ("/plan", "nav_msgs/msg/Path", 200, 1),
+            ("/scan", "sensor_msgs/msg/LaserScan", 150, 1),
+            ("/plan", "nav_msgs/msg/Path", 300, 1),
+            ("/navigate_to_pose/_action/status", "action_msgs/msg/GoalStatusArray", 250, 1),
         ]
         if pose_mode == "odom":
-            subs.append(("/odom", "nav_msgs/msg/Odometry", 50, 1))
+            subs.append(("/odom", "nav_msgs/msg/Odometry", 66, 1))
         elif pose_mode == "odom_raw":
-            subs.append(("/odom_raw", "nav_msgs/msg/Odometry", 50, 1))
+            subs.append(("/odom_raw", "nav_msgs/msg/Odometry", 66, 1))
         else:
-            subs.append(("/odom", "nav_msgs/msg/Odometry", 50, 1))
-            subs.append(("/odom_raw", "nav_msgs/msg/Odometry", 50, 1))
+            subs.append(("/odom", "nav_msgs/msg/Odometry", 66, 1))
+            subs.append(("/odom_raw", "nav_msgs/msg/Odometry", 250, 1))
         for topic, msg_type, throttle_rate, queue_length in subs:
             await self._send_json(
                 {
@@ -813,6 +827,20 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                     if "x" in pos and "y" in pos:
                         pts.append([float(pos["x"]), float(pos["y"])])
                 self.store.update_plan(pts, topic_name="/plan", sender=sender)
+        elif topic == "/navigate_to_pose/_action/status":
+            status_list = msg.get("status_list")
+            if isinstance(status_list, list) and status_list:
+                latest = status_list[-1] or {}
+                uuid_raw = ((latest.get("goal_info") or {}).get("goal_id") or {}).get("uuid")
+                if isinstance(uuid_raw, (list, tuple)):
+                    goal_id = ",".join(str(x) for x in uuid_raw)
+                elif isinstance(uuid_raw, (bytes, bytearray)):
+                    goal_id = uuid_raw.hex()
+                else:
+                    goal_id = str(uuid_raw or "")
+                status_code = latest.get("status")
+                if isinstance(status_code, int) and not isinstance(status_code, bool):
+                    self.store.update_nav2_action(goal_id, status_code)
         elif topic == self._camera_topic:
             if self._camera_msg_type == "sensor_msgs/msg/Image":
                 jpeg_b64 = _encode_raw_ros_image_to_jpeg_b64(msg)
@@ -947,7 +975,11 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
     async def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
         if self._ws is None or not self.connected:
             return
-        t0 = time.monotonic()
+        is_zero = vx == 0.0 and vy == 0.0 and wz == 0.0
+        now = time.monotonic()
+        if not is_zero and (now - self._last_cmd_sent_at) < 0.04:
+            return
+        t0 = now
         try:
             if not self._advertised_cmd:
                 await self._send_json(
@@ -968,7 +1000,8 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                     },
                 }
             )
-            self.cmd_send_ms = (time.monotonic() - t0) * 1000.0
+            self._last_cmd_sent_at = time.monotonic()
+            self.cmd_send_ms = (self._last_cmd_sent_at - t0) * 1000.0
             self.store.update_cmd_echo(float(vx), float(vy), float(wz))
         except Exception as exc:
             self.last_error = f"下发 /cmd_vel 异常: {exc}"

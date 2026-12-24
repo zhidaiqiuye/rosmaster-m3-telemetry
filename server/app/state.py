@@ -128,6 +128,11 @@ class TelemetryStore:
         }
         self.lidar_monotonic: float = 0.0
         self.plan: list[list[float]] = []
+        self.nav2_action: dict[str, Any] = {
+            "goalId": None,
+            "status": None,
+            "updatedAt": 0.0,
+        }
         self.topics: dict[str, TopicState] = {}
         self._init_topics()
 
@@ -180,6 +185,11 @@ class TelemetryStore:
         }
         self.lidar_monotonic = 0.0
         self.plan = []
+        self.nav2_action = {
+            "goalId": None,
+            "status": None,
+            "updatedAt": 0.0,
+        }
         self._init_topics()
         self.version += 1
 
@@ -376,6 +386,14 @@ class TelemetryStore:
         if self.plan:
             self.plan = []
             self.version += 1
+
+    def update_nav2_action(self, goal_id: str, status: int) -> None:
+        self.nav2_action = {
+            "goalId": str(goal_id),
+            "status": int(status),
+            "updatedAt": self._clock(),
+        }
+        self.version += 1
 
     def clear_trail(self) -> None:
         self.trail.clear()

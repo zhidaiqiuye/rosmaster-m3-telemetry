@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import type {
   LidarScanData,
   NavGoalRequest,
@@ -50,12 +50,58 @@ const STATUS_META: Record<NavStatus, { label: string; tone: string }> = {
   idle: { label: '空闲', tone: 'muted' },
   navigating: { label: '导航中', tone: 'ok' },
   avoiding: { label: '雷达绕障', tone: 'warn' },
-  reached: { label: '已到达', tone: 'ok' },
+  reached: { label: '✓ 已到达', tone: 'ok' },
   blocked: { label: '路径受阻', tone: 'fault' },
   stuck: { label: '卡死保护', tone: 'fault' },
   lidar_stale: { label: '雷达离线', tone: 'fault' },
   cancelled: { label: '已取消', tone: 'muted' }
 }
+
+const initialDistance = ref<number | null>(null)
+const bannerDismissed = ref(false)
+
+watch(
+  () => [props.navigation.active, props.navigation.distanceRemaining] as const,
+  ([active, dist], prev) => {
+    const wasActive = prev?.[0] ?? false
+    if (!active) {
+      if (props.navigation.state !== 'reached') {
+        initialDistance.value = null
+      }
+      return
+    }
+    if (!wasActive) {
+      initialDistance.value = dist !== null && dist > 0.05 ? dist : null
+    } else if (initialDistance.value === null && dist !== null && dist > 0.05) {
+      initialDistance.value = dist
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => [props.navigation.state, props.navigation.message] as const,
+  () => {
+    bannerDismissed.value = false
+  }
+)
+
+const isResultBannerState = computed(() =>
+  ['reached', 'blocked', 'stuck', 'lidar_stale'].includes(props.navigation.state)
+)
+
+const progressPct = computed(() => {
+  if (props.navigation.state === 'reached') return 100
+  const init = initialDistance.value
+  const remain = props.navigation.distanceRemaining
+  if (init === null || init <= 0 || remain === null || remain === undefined) return 0
+  return Math.max(0, Math.min(100, Math.round((1 - remain / init) * 100)))
+})
+
+const elapsedText = computed(() => {
+  const sec = props.navigation.elapsedSec
+  return sec === null || sec === undefined ? null : `${sec.toFixed(1)}s`
+})
 
 const badge = computed(() => STATUS_META[props.navigation.state] ?? STATUS_META.idle)
 
@@ -226,7 +272,35 @@ function submitNav(): void {
         </div>
       </div>
 
-      <p v-if="navigation.message" class="msg">{{ navigation.message }}</p>
+      <div v-if="navigation.active" class="progress-wrap">
+        <div class="progress-meta tabular">
+          <span>导航进度 {{ progressPct }}%</span>
+          <span v-if="elapsedText">耗时 {{ elapsedText }}</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-bar" :style="{ width: `${progressPct}%` }"></div>
+        </div>
+      </div>
+
+      <div
+        v-if="isResultBannerState && !bannerDismissed"
+        class="result-banner"
+        :class="navigation.state === 'reached' ? 'result-banner--ok' : 'result-banner--fault'"
+        role="status"
+      >
+        <span class="result-banner__text">
+          {{ navigation.state === 'reached' ? '✓ ' : '⚠ ' }}{{ navigation.message || badge.label }}
+        </span>
+        <button
+          type="button"
+          class="result-banner__close"
+          aria-label="关闭提示"
+          @click="bannerDismissed = true"
+        >
+          ×
+        </button>
+      </div>
+      <p v-else-if="navigation.message" class="msg">{{ navigation.message }}</p>
       <p v-else class="msg msg--hint">
         可在地图工具栏点击「点击选点」直接拾取目标，或手动输入坐标后出发
       </p>
@@ -476,6 +550,79 @@ function submitNav(): void {
 
 .msg--hint {
   color: var(--text-muted);
+}
+
+.progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-inset);
+  border: var(--border-w) solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--status-ok, #4fb286);
+  transition: width 0.2s ease;
+}
+
+.result-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  border: var(--border-w) solid transparent;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.result-banner--ok {
+  color: var(--status-ok, #4fb286);
+  background: rgba(79, 178, 134, 0.14);
+  border-color: rgba(79, 178, 134, 0.55);
+}
+
+.result-banner--fault {
+  color: var(--status-fault, #e0564b);
+  background: rgba(224, 86, 75, 0.14);
+  border-color: rgba(224, 86, 75, 0.55);
+}
+
+.result-banner__text {
+  flex: 1;
+}
+
+.result-banner__close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.result-banner__close:hover {
+  opacity: 1;
 }
 
 .actions {

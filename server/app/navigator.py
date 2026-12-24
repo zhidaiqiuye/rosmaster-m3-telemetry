@@ -85,11 +85,18 @@ class LidarNavigator:
         self._stuck_ref_xy: Optional[tuple[float, float]] = None
         self._stuck_ref_time: float = 0.0
         self._started_at: float = 0.0
+        self._elapsed_sec: Optional[float] = None
+        self._nav2_baseline_goal_id: Optional[str] = None
 
     def is_active(self) -> bool:
         return self.state in ("navigating", "avoiding")
 
-    def start(self, req: NavGoalRequest) -> None:
+    def start(
+        self,
+        req: NavGoalRequest,
+        *,
+        baseline_nav2_goal_id: Optional[str] = None,
+    ) -> None:
         now = self._clock()
         self.mode = req.mode
         self.goal = req
@@ -104,21 +111,65 @@ class LidarNavigator:
         self._stuck_ref_xy = None
         self._stuck_ref_time = now
         self._started_at = now
+        self._elapsed_sec = 0.0
+        self._nav2_baseline_goal_id = baseline_nav2_goal_id
 
-    def monitor_nav2(self, *, odom: dict[str, Any], lidar: dict[str, Any]) -> NavStepResult:
+    def monitor_nav2(
+        self,
+        *,
+        odom: dict[str, Any],
+        lidar: dict[str, Any],
+        nav2_action: Optional[dict[str, Any]] = None,
+    ) -> NavStepResult:
         """车端 Nav2 模式：仅监控位姿进度与到达判定，不下发 /cmd_vel 避免冲突。"""
         if not self.is_active() or self.goal is None:
             return NavStepResult(0.0, 0.0, 0.0, finished=False)
+        now = self._clock()
+        self._elapsed_sec = max(0.0, now - self._started_at)
         self.min_obstacle_dist = lidar.get("minRange")
+
         x = odom.get("x")
         y = odom.get("y")
-        if x is None or y is None:
+        dist: Optional[float] = None
+        if x is not None and y is not None:
+            dist = math.hypot(self.goal.x - float(x), self.goal.y - float(y))
+            self.distance_remaining = dist
+
+        # 优先使用车端 Nav2 /navigate_to_pose/_action/status 权威状态
+        if nav2_action is not None:
+            status_code = nav2_action.get("status")
+            goal_id = nav2_action.get("goalId")
+            updated_at = float(nav2_action.get("updatedAt") or 0.0)
+            is_fresh_for_goal = (
+                goal_id != self._nav2_baseline_goal_id
+                or (updated_at - self._started_at) >= 0.6
+            )
+            if status_code is not None and is_fresh_for_goal:
+                if status_code == 4:
+                    self.state = "reached"
+                    self.distance_remaining = dist if dist is not None else 0.0
+                    self.message = (
+                        f"车端 Nav2 已到达目标点 ({self.goal.x:.2f}, {self.goal.y:.2f})"
+                        f"（耗时 {self._elapsed_sec:.1f}s）"
+                    )
+                    return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
+                if status_code == 6:
+                    self.state = "blocked"
+                    self.message = "车端 Nav2 导航中止（路径受阻或目标不可达），请重新选点"
+                    return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
+                if status_code == 5:
+                    self.state = "cancelled"
+                    self.message = "车端 Nav2 任务已被取消"
+                    return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
+
+        if dist is None:
             return NavStepResult(0.0, 0.0, 0.0, finished=False)
-        dist = math.hypot(self.goal.x - float(x), self.goal.y - float(y))
-        self.distance_remaining = dist
-        if dist <= max(0.12, self.goal.goalTolerance):
+        if dist <= max(0.18, self.goal.goalTolerance):
             self.state = "reached"
-            self.message = f"车端 Nav2 已到达目标点 ({self.goal.x:.2f}, {self.goal.y:.2f})"
+            self.message = (
+                f"车端 Nav2 已到达目标点 ({self.goal.x:.2f}, {self.goal.y:.2f})"
+                f"（耗时 {self._elapsed_sec:.1f}s）"
+            )
             return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
         self.message = f"车端 Nav2 执行中（剩余 {dist:.2f}m）"
         return NavStepResult(0.0, 0.0, 0.0, finished=False)
@@ -126,6 +177,7 @@ class LidarNavigator:
     def cancel(self, reason: str = "导航已取消") -> bool:
         was_active = self.is_active()
         if was_active:
+            self._elapsed_sec = max(0.0, self._clock() - self._started_at)
             self.state = "cancelled"
             self.message = reason
             self._prev_steer = None
@@ -138,8 +190,12 @@ class LidarNavigator:
         self.steer_angle_deg = 0.0
         self.message = ""
         self._prev_steer = None
+        self._elapsed_sec = None
+        self._nav2_baseline_goal_id = None
 
     def snapshot(self) -> dict[str, Any]:
+        if self.is_active():
+            self._elapsed_sec = max(0.0, self._clock() - self._started_at)
         goal_dict = None
         if self.goal is not None:
             goal_dict = {
@@ -165,6 +221,7 @@ class LidarNavigator:
                 round(self.min_obstacle_dist, 3) if self.min_obstacle_dist is not None else None
             ),
             "steerAngleDeg": round(self.steer_angle_deg, 1),
+            "elapsedSec": round(self._elapsed_sec, 1) if self._elapsed_sec is not None else None,
             "message": self.message,
         }
 
@@ -213,9 +270,13 @@ class LidarNavigator:
                     self.message = f"正在对齐目标朝向（偏差 {math.degrees(yaw_err):.0f}°）"
                     return NavStepResult(0.0, 0.0, wz, finished=False)
 
+            self._elapsed_sec = max(0.0, now - self._started_at)
             self.state = "reached"
             self.steer_angle_deg = 0.0
-            self.message = f"已到达目标点 ({goal.x:.2f}, {goal.y:.2f})"
+            self.message = (
+                f"已到达目标点 ({goal.x:.2f}, {goal.y:.2f})"
+                f"（耗时 {self._elapsed_sec:.1f}s）"
+            )
             return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
 
         # 2. 防卡死检测
@@ -228,6 +289,7 @@ class LidarNavigator:
                 self._stuck_ref_xy = (x, y)
                 self._stuck_ref_time = now
             elif now - self._stuck_ref_time >= STUCK_WINDOW_SEC:
+                self._elapsed_sec = max(0.0, now - self._started_at)
                 self.state = "stuck"
                 self.message = "长时间无有效前进位移，已自动保护停机"
                 return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
@@ -250,6 +312,7 @@ class LidarNavigator:
         # 4. 雷达新鲜度保护
         sectors = lidar.get("sectors") or []
         if not sectors or lidar_age_sec > LIDAR_STALE_TIMEOUT_SEC:
+            self._elapsed_sec = max(0.0, now - self._started_at)
             self.state = "lidar_stale"
             self.message = "激光雷达数据超时/离线，已触发安全停机"
             return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
@@ -320,6 +383,7 @@ class LidarNavigator:
         if best_idx is None:
             # 所有方向均被阻塞：尝试寻找最远/最安全反方向微退脱困，若四周过近则安全停机
             if global_min is not None and global_min < inflate_r * 0.55:
+                self._elapsed_sec = max(0.0, now - self._started_at)
                 self.state = "blocked"
                 self.message = f"四周存在近距障碍物（最近 {global_min:.2f}m），已安全停机"
                 return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
@@ -330,6 +394,7 @@ class LidarNavigator:
                 default=None,
             )
             if nearest_idx is None:
+                self._elapsed_sec = max(0.0, now - self._started_at)
                 self.state = "blocked"
                 self.message = "路径受阻，已安全停机"
                 return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)
@@ -337,6 +402,7 @@ class LidarNavigator:
             escape_ang = wrap_angle(sector_angles[nearest_idx] + math.pi)
             escape_min = self._min_in_cone(sector_angles, sector_dists, escape_ang, math.radians(35.0))
             if escape_min is not None and escape_min < inflate_r * 0.75:
+                self._elapsed_sec = max(0.0, now - self._started_at)
                 self.state = "blocked"
                 self.message = f"路径完全受阻（最近障碍 {global_min or 0.0:.2f}m），已安全停机"
                 return NavStepResult(0.0, 0.0, 0.0, finished=True, notice=self.message)

@@ -120,7 +120,7 @@ def test_fastapi_endpoints_and_websocket_multi_client_lease() -> None:
         health = client.get("/api/health").json()
         assert health["ok"] is True
         assert health["robotCount"] == 1
-        assert health["settings"]["cmdLoopHz"] == 100
+        assert health["settings"]["cmdLoopHz"] == 20
 
         # 动态添加第二辆小车并切换控制频率
         added = client.post(

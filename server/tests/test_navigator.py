@@ -253,7 +253,7 @@ def test_rosbridge_cmd_vel_and_odom_conflict_detection() -> None:
         store, ConnectionConfig(upstreamSource="rosbridge", poseSource="odom")
     )
 
-    # 1. 常规手柄 + Nav2 节点不应触发假冲突，且应识别 nav2_ready=True
+    # 1. 常规桥接 + Nav2 节点不应触发假冲突，且应识别 nav2_ready=True
     asyncio.run(
         adapter._handle_service_response(
             {
@@ -262,7 +262,7 @@ def test_rosbridge_cmd_vel_and_odom_conflict_detection() -> None:
                 "values": {
                     "publishers": [
                         "/rosbridge_websocket",
-                        "/joy_ctrl",
+                        "/m3_console_bridge",
                         "/velocity_smoother",
                         "/behavior_server",
                     ]
@@ -273,6 +273,19 @@ def test_rosbridge_cmd_vel_and_odom_conflict_detection() -> None:
     assert adapter.nav2_ready is True
     assert adapter.cmd_vel_conflict is False
     assert adapter.cmd_vel_other_publishers == []
+
+    # 1b. /joy_ctrl 会以 ~18Hz 广播零速抢占控制权，必须准确报冲突
+    asyncio.run(
+        adapter._handle_service_response(
+            {
+                "result": True,
+                "id": "check_cmd_vel_pubs",
+                "values": {"publishers": ["/rosbridge_websocket", "/joy_ctrl"]},
+            }
+        )
+    )
+    assert adapter.cmd_vel_conflict is True
+    assert adapter.cmd_vel_other_publishers == ["/joy_ctrl"]
 
     # 2. 出现未知发布者时应准确标记 cmd_vel_conflict=True
     asyncio.run(
@@ -311,6 +324,127 @@ def test_rosbridge_cmd_vel_and_odom_conflict_detection() -> None:
     )
     assert adapter.odom_conflict is False
     assert adapter.odom_publishers == ["/ekf_node"]
+
+
+def test_nav2_action_status_parsing_and_monitor_completion() -> None:
+    clock = [100.0]
+    store = TelemetryStore(clock=lambda: clock[0])
+    adapter = RosbridgeUpstreamAdapter(
+        store, ConnectionConfig(upstreamSource="rosbridge", poseSource="odom")
+    )
+
+    # 1. 解析旧的已完成 goal status（作为 baseline）
+    adapter._handle_publish(
+        "/navigate_to_pose/_action/status",
+        {
+            "status_list": [
+                {
+                    "goal_info": {"goal_id": {"uuid": [1, 2, 3, 4]}},
+                    "status": 4,
+                }
+            ]
+        },
+    )
+    assert store.nav2_action["goalId"] == "1,2,3,4"
+    assert store.nav2_action["status"] == 4
+
+    nav = LidarNavigator(clock=lambda: clock[0])
+    nav.start(
+        NavGoalRequest(mode="nav2", frameId="map", x=2.0, y=0.0),
+        baseline_nav2_goal_id=store.nav2_action["goalId"],
+    )
+
+    # 刚下发 0.1s 内应忽略旧的 baseline SUCCEEDED 状态
+    clock[0] += 0.1
+    res = nav.monitor_nav2(
+        odom={"x": 0.0, "y": 0.0},
+        lidar={"minRange": 1.5},
+        nav2_action=store.nav2_action,
+    )
+    assert res.finished is False
+    assert nav.state == "navigating"
+
+    # 新的 goalId 上报 status=4 (SUCCEEDED) -> 立即判定 reached 并包含耗时
+    clock[0] += 3.4
+    adapter._handle_publish(
+        "/navigate_to_pose/_action/status",
+        {
+            "status_list": [
+                {
+                    "goal_info": {"goal_id": {"uuid": [5, 6, 7, 8]}},
+                    "status": 4,
+                }
+            ]
+        },
+    )
+    res2 = nav.monitor_nav2(
+        odom={"x": 1.86, "y": 0.0},
+        lidar={"minRange": 1.5},
+        nav2_action=store.nav2_action,
+    )
+    assert res2.finished is True
+    assert nav.state == "reached"
+    assert "耗时" in nav.message
+
+    # 新的 goalId 上报 status=6 (ABORTED) -> 判定 blocked
+    nav.start(
+        NavGoalRequest(mode="nav2", frameId="map", x=3.0, y=0.0),
+        baseline_nav2_goal_id=store.nav2_action["goalId"],
+    )
+    clock[0] += 1.0
+    adapter._handle_publish(
+        "/navigate_to_pose/_action/status",
+        {
+            "status_list": [
+                {
+                    "goal_info": {"goal_id": {"uuid": [9, 9, 9, 9]}},
+                    "status": 6,
+                }
+            ]
+        },
+    )
+    res3 = nav.monitor_nav2(
+        odom={"x": 1.0, "y": 0.0},
+        lidar={"minRange": 0.3},
+        nav2_action=store.nav2_action,
+    )
+    assert res3.finished is True
+    assert nav.state == "blocked"
+
+    # 无 action status 时的距离兜底阈值应覆盖 Nav2 0.15m 容差（0.14m <= 0.18m）
+    nav.start(NavGoalRequest(mode="nav2", frameId="map", x=1.0, y=0.0, goalTolerance=0.08))
+    clock[0] += 2.0
+    res4 = nav.monitor_nav2(odom={"x": 0.86, "y": 0.0}, lidar={"minRange": 1.2})
+    assert res4.finished is True
+    assert nav.state == "reached"
+    assert "耗时" in nav.message
+
+
+def test_shared_udp_adapter_ingests_nav2_ready_and_action() -> None:
+    from app.fleet import SharedUdpAdapter, SharedUdpHub
+    from app.models import RobotConfig
+
+    store = TelemetryStore()
+    hub = SharedUdpHub()
+    cfg = RobotConfig(id="m3-03", name="M3-03", upstreamSource="udp_bridge", carHost="10.29.55.124")
+    adapter = SharedUdpAdapter("m3-03", hub, store, cfg)
+
+    adapter.ingest_packet(
+        {
+            "type": "car_state",
+            "car_id": "m3-03",
+            "cmd_port": 9001,
+            "source": "odom",
+            "pose": {"x": 1.0, "y": 2.0, "yaw": 0.0, "vx": 0.0, "vy": 0.0, "wz": 0.0},
+            "nav2_ready": True,
+            "nav2_action": {"goal_id": "7,8,9", "status": 4},
+        },
+        ("10.29.55.124", 9000),
+    )
+    assert adapter.nav2_ready is True
+    assert store.nav2_action["goalId"] == "7,8,9"
+    assert store.nav2_action["status"] == 4
+    assert store.odom["x"] == 1.0
 
 
 

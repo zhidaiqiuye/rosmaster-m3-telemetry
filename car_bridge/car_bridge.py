@@ -17,11 +17,12 @@ import socket
 import time
 
 import rclpy
+from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import Float32
 
@@ -29,6 +30,12 @@ QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=10,
+)
+NAV2_STATUS_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=5,
 )
 WATCHDOG_TIMEOUT_SEC = 0.5
 LIDAR_SECTORS = 72
@@ -151,6 +158,8 @@ class CarBidirectionalBridge(Node):
         self.lidar_count = 0
         self.plan = []
         self.plan_time = 0.0
+        self.nav2_action = None
+        self.nav2_ready = False
 
         self.ix = self.iy = self.iyaw = 0.0
         self.last_int_time = None
@@ -165,12 +174,18 @@ class CarBidirectionalBridge(Node):
         self.create_subscription(Twist, "/cmd_vel", self.on_cmd, QOS)
         self.create_subscription(LaserScan, scan_topic, self.on_scan, QOS)
         self.create_subscription(Path, plan_topic, self.on_plan, QOS)
+        self.create_subscription(
+            GoalStatusArray,
+            "/navigate_to_pose/_action/status",
+            self.on_nav2_status,
+            NAV2_STATUS_QOS,
+        )
         self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self.goal_pub = self.create_publisher(PoseStamped, "/goal_pose", 10)
         self.nav2_cancel_cli = self.create_client(CancelGoal, "/navigate_to_pose/_action/cancel_goal")
 
         self.create_timer(1.0 / rate, self.send)
-        self.create_timer(0.02, self.poll_cmd_udp)
+        self.create_timer(0.01, self.poll_cmd_udp)
         self.create_timer(2.0, self.report)
         self.get_logger().info(
             f"m3_console_bridge -> udp://{host}:{port} @ {rate} Hz | cmd_port={cmd_port} | pose={pose_mode} | scan={scan_topic} | plan={plan_topic}"
@@ -211,6 +226,13 @@ class CarBidirectionalBridge(Node):
         self.plan = downsample_path(msg)
         self.plan_time = time.time()
 
+    def on_nav2_status(self, msg):
+        if msg.status_list:
+            latest = msg.status_list[-1]
+            goal_id = ",".join(str(x) for x in latest.goal_info.goal_id.uuid)
+            status = int(latest.status)
+            self.nav2_action = {"goal_id": goal_id, "status": status}
+
     def publish_twist(self, vx, vy, wz):
         msg = Twist()
         msg.linear.x = float(vx)
@@ -220,7 +242,9 @@ class CarBidirectionalBridge(Node):
 
     def publish_nav2_goal(self, x, y, yaw, frame_id="map"):
         msg = PoseStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        # 使用 0 时间戳让车端 Nav2 自动取最新 TF，避免时钟偏移导致丢包
+        msg.header.stamp.sec = 0
+        msg.header.stamp.nanosec = 0
         msg.header.frame_id = str(frame_id or "map")
         msg.pose.position.x = float(x)
         msg.pose.position.y = float(y)
@@ -306,13 +330,13 @@ class CarBidirectionalBridge(Node):
             return "odom_raw", self.odom_raw.data
         if m == "integrate":
             return "integrate", self.integrated_pose()
-        if self.odom.fresh() and self.odom.moves:
+        if self.odom.fresh(5.0) and self.odom.moves:
             return "odom", self.odom.data
         if self.odom_raw.fresh() and self.odom_raw.moves:
             return "odom_raw", self.odom_raw.data
         if self.odom_raw.fresh():
             return "integrate", self.integrated_pose()
-        if self.odom.fresh():
+        if self.odom.fresh(5.0):
             return "odom", self.odom.data
         return "none", None
 
@@ -321,6 +345,7 @@ class CarBidirectionalBridge(Node):
         lidar = self.lidar if (self.lidar is not None and time.time() - self.lidar_time < LIDAR_STALE_SEC) else None
         if pose is None and self.imu is None and self.battery is None and lidar is None:
             return
+        self.nav2_ready = self.nav2_cancel_cli.service_is_ready()
         self.seq += 1
         packet = {
             "type": "car_state",
@@ -333,7 +358,10 @@ class CarBidirectionalBridge(Node):
             "imu": self.imu,
             "battery": self.battery,
             "cmd": self.cmd,
+            "nav2_ready": self.nav2_ready,
         }
+        if self.nav2_action is not None:
+            packet["nav2_action"] = self.nav2_action
         if lidar is not None:
             packet["lidar"] = lidar
         if self.plan and time.time() - self.plan_time < PLAN_STALE_SEC:

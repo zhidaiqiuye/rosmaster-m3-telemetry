@@ -203,10 +203,21 @@ class SharedUdpAdapter(BaseAdapter):
         if isinstance(plan, list):
             self.store.update_plan(plan, topic_name="/plan", sender=sender_ip)
 
+        if "nav2_ready" in pkt:
+            self.nav2_ready = bool(pkt["nav2_ready"])
+
+        nav2_action = pkt.get("nav2_action")
+        if isinstance(nav2_action, dict):
+            status = nav2_action.get("status")
+            if isinstance(status, int) and not isinstance(status, bool):
+                goal_id = nav2_action.get("goal_id")
+                self.store.update_nav2_action(str(goal_id or ""), status)
+
     async def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
         target_ip = self._last_sender_ip or self.config.carHost
         if not target_ip:
             return
+        t0 = time.monotonic()
         payload = json.dumps(
             {
                 "type": "cmd_vel",
@@ -219,6 +230,8 @@ class SharedUdpAdapter(BaseAdapter):
         ).encode("utf-8")
         try:
             self.hub.send_udp(payload, (target_ip, self._last_cmd_port))
+            self.cmd_send_ms = (time.monotonic() - t0) * 1000.0
+            self.store.update_cmd_echo(float(vx), float(vy), float(wz))
         except OSError as exc:
             self.last_error = f"UDP 下发失败: {exc}"
 
@@ -356,7 +369,10 @@ class RobotSession:
             self.guard.acquire("__nav2__")
             self.smoother.reset_zero()
             self._zero_tail_remaining = 0
-            self.navigator.start(req)
+            self.navigator.start(
+                req,
+                baseline_nav2_goal_id=self.store.nav2_action.get("goalId"),
+            )
             yaw_rad = math.radians(req.yawDeg) if req.yawDeg is not None else float(self.store.odom.get("yaw") or 0.0)
             await self.adapter.send_nav2_goal(req.x, req.y, yaw_rad, req.frameId)
             self.store.version += 1
@@ -421,7 +437,9 @@ class RobotSession:
                         self.navigator.cancel("控制权已被接管，Nav2 监控已中止")
                     else:
                         res = self.navigator.monitor_nav2(
-                            odom=self.store.odom, lidar=self.store.lidar
+                            odom=self.store.odom,
+                            lidar=self.store.lidar,
+                            nav2_action=self.store.nav2_action,
                         )
                         if res.finished:
                             self.guard.release("__nav2__")
@@ -536,7 +554,7 @@ class FleetManager:
         self.config_path = config_path
         self.udp_hub = SharedUdpHub()
         self.settings = initial_settings or FleetSettings(
-            cmdLoopHz=int(os.getenv("CMD_LOOP_HZ", "100"))
+            cmdLoopHz=int(os.getenv("CMD_LOOP_HZ", "20"))
         )
         self._on_deadman = on_deadman or self._noop_deadman
         self.sessions: dict[str, RobotSession] = {}

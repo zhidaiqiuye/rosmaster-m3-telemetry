@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElNotification } from 'element-plus'
 import StatusBar from '@/components/StatusBar.vue'
 import FleetStrip from '@/components/FleetStrip.vue'
 import FleetManagerDrawer from '@/components/FleetManagerDrawer.vue'
@@ -18,6 +18,7 @@ import {
   TOPICS,
   type ControlScope,
   type NavGoalRequest,
+  type NavStatus,
   type RobotConfig,
   type SyncMissionRequest,
   type TeleopGearKey
@@ -85,6 +86,77 @@ const cameraOpen = ref(false)
 const topicsDrawerOpen = ref(false)
 const fleetDrawerOpen = ref(false)
 const draftGoal = ref<{ x: number; y: number } | null>(null)
+const prevNavStateByRobot: Record<string, NavStatus> = {}
+
+function playNavChime(kind: 'success' | 'error'): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const now = ctx.currentTime
+    const notes = kind === 'success' ? [523.25, 659.25] : [330, 247]
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14)
+      gain.gain.setValueAtTime(0.08, now + idx * 0.14)
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.22)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(now + idx * 0.14)
+      osc.stop(now + idx * 0.14 + 0.24)
+    })
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {})
+    }, 600)
+  } catch {
+    // 无音频环境或浏览器自动播放策略阻止时静默忽略
+  }
+}
+
+watch(
+  () =>
+    robotList.value.map((r) => ({
+      id: r.config.id,
+      name: r.config.name,
+      state: r.status.navigation?.state ?? 'idle',
+      message: r.status.navigation?.message ?? ''
+    })),
+  (entries) => {
+    for (const item of entries) {
+      const prev = prevNavStateByRobot[item.id]
+      prevNavStateByRobot[item.id] = item.state
+      const wasRunning = prev === 'navigating' || prev === 'avoiding'
+      if (!wasRunning) continue
+      if (item.state === 'reached') {
+        ElNotification.success({
+          title: `${item.name} 导航完成`,
+          message: item.message || '已顺利到达目标点',
+          duration: 5000,
+          position: 'top-right'
+        })
+        playNavChime('success')
+        if (item.id === activeRobotId.value) {
+          draftGoal.value = null
+        }
+      } else if (
+        item.state === 'blocked' ||
+        item.state === 'stuck' ||
+        item.state === 'lidar_stale'
+      ) {
+        ElNotification.error({
+          title: `${item.name} 导航中止`,
+          message: item.message || '导航异常停止',
+          duration: 6000,
+          position: 'top-right'
+        })
+        playNavChime('error')
+      }
+    }
+  },
+  { immediate: true }
+)
 
 const lockedByOther = computed(
   () => targetLockedByOther.value || mission.active || activeNavigation.value.active

@@ -86,6 +86,7 @@ export interface NavigationState {
   distanceRemaining: number | null
   minObstacleDist: number | null
   steerAngleDeg: number
+  elapsedSec?: number | null
   message: string
 }
 
@@ -253,8 +254,8 @@ export const CMD_VEL = {
 } as const
 
 export const TELEOP = {
-  /** 按住方向键或拖拽摇杆时的前端心跳发布周期（毫秒，100 Hz） */
-  publishIntervalMs: 10,
+  /** 按住方向键或拖拽摇杆时的前端心跳发布周期（毫秒，20 Hz，避免淹没单线程 rosbridge） */
+  publishIntervalMs: 50,
   /** 松开后补发零速的次数 */
   stopBurstCount: 3,
   /** 速度档位：前进/横移线速度 m/s，角速度 rad/s */

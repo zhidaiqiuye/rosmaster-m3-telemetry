@@ -112,6 +112,7 @@ const DEFAULT_NAVIGATION: NavigationState = {
   distanceRemaining: null,
   minObstacleDist: null,
   steerAngleDeg: 0,
+  elapsedSec: null,
   message: ''
 }
 
