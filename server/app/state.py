@@ -387,6 +387,17 @@ class TelemetryStore:
             self.plan = []
             self.version += 1
 
+    def set_local_plan(self, points: list[list[float]]) -> None:
+        """更新工作台无图避障生成的局部平滑路径（不影响在线判定、rxHz 或 Nav2 /plan 话题状态）。"""
+        formatted = [
+            [round(float(p[0]), 3), round(float(p[1]), 3)]
+            for p in points
+            if len(p) >= 2
+        ][:120]
+        if formatted != self.plan:
+            self.plan = formatted
+            self.version += 1
+
     def update_nav2_action(self, goal_id: str, status: int) -> None:
         self.nav2_action = {
             "goalId": str(goal_id),

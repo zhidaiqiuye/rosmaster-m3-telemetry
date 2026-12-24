@@ -77,14 +77,23 @@ class SyncMissionRequest(BaseModel):
     distanceM: Optional[float] = Field(default=None, gt=0.0, le=50.0)
 
 
-class NavGoalRequest(BaseModel):
-    mode: NavMode = "local_vfh"
-    frameId: str = "map"
+class WaypointItem(BaseModel):
     x: float
     y: float
     yawDeg: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+
+
+class NavGoalRequest(BaseModel):
+    mode: NavMode = "local_vfh"
+    frameId: str = "map"
+    x: float = 0.0
+    y: float = 0.0
+    yawDeg: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    waypoints: Optional[list[WaypointItem]] = Field(default=None, max_length=50)
+    loop: bool = False
+    skipUnreachable: bool = False
     maxSpeed: float = Field(default=0.30, ge=0.10, le=0.80)
-    safetyDist: float = Field(default=0.45, ge=0.25, le=1.20)
+    safetyDist: float = Field(default=0.30, ge=0.22, le=1.20)
     avoidObstacles: bool = True
     goalTolerance: float = Field(default=0.08, ge=0.03, le=0.50)
 

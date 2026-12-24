@@ -13,12 +13,20 @@ const props = defineProps<{
   connected: boolean
   expanded?: boolean
   draftGoal?: { x: number; y: number } | null
+  draftWaypoints?: Array<{ x: number; y: number }>
+  routeLoop?: boolean
+  hideFinishedRoute?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'clear-trail', all: boolean): void
   (e: 'toggle-expand'): void
   (e: 'pick-goal', x: number, y: number): void
+  (e: 'append-waypoint', x: number, y: number): void
+  (e: 'undo-waypoint'): void
+  (e: 'clear-waypoints'): void
+  (e: 'enter-goal-mode'): void
+  (e: 'enter-route-mode'): void
   (e: 'add-obstacle', x: number, y: number): void
   (e: 'clear-obstacles'): void
 }>()
@@ -30,7 +38,7 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 const follow = ref(true)
 const showRings = ref(true)
 const showLidar = ref(true)
-const interactMode = ref<'pan' | 'goal' | 'obstacle'>('pan')
+const interactMode = ref<'pan' | 'goal' | 'route' | 'obstacle'>('pan')
 
 const scaleBar = reactive({
   meters: 0.5,
@@ -65,6 +73,16 @@ const activeRobot = computed(
   () => props.robots.find((r) => r.isActive) ?? props.robots[0] ?? null
 )
 const activeIsMock = computed(() => activeRobot.value?.upstreamSource === 'mock')
+
+const canClearRoute = computed(
+  () =>
+    (props.draftWaypoints?.length ?? 0) > 0 ||
+    Boolean(
+      !props.hideFinishedRoute &&
+        !activeRobot.value?.navigation?.active &&
+        (activeRobot.value?.navigation?.route?.waypoints?.length ?? 0) > 0
+    )
+)
 
 const anyPose = computed(() =>
   props.robots.some((r) => r.x !== null && r.y !== null && r.yaw !== null)
@@ -351,44 +369,190 @@ function drawNavGoal(
   robot: MapRobotView,
   gx: number,
   gy: number,
-  isDraft: boolean,
+  status: 'draft' | 'active' | 'unreachable',
   width: number,
   height: number
 ): void {
   const [gsx, gsy] = worldToScreen(gx, gy, view, width, height)
   ctx.save()
 
+  const isDraft = status === 'draft'
+  const isUnreachable = status === 'unreachable'
+
   if (robot.x !== null && robot.y !== null) {
     const [rsx, rsy] = worldToScreen(robot.x, robot.y, view, width, height)
     ctx.beginPath()
     ctx.setLineDash([5, 5])
     ctx.lineWidth = isDraft ? 1.2 : 1.8
-    ctx.strokeStyle = isDraft ? 'rgba(79, 178, 134, 0.55)' : 'rgba(79, 178, 134, 0.9)'
+    ctx.strokeStyle = isUnreachable
+      ? 'rgba(224, 86, 75, 0.85)'
+      : isDraft
+        ? 'rgba(79, 178, 134, 0.55)'
+        : 'rgba(79, 178, 134, 0.9)'
     ctx.moveTo(rsx, rsy)
     ctx.lineTo(gsx, gsy)
     ctx.stroke()
     ctx.setLineDash([])
   }
 
-  // 靶心圆
-  const color = isDraft ? '#f0a43a' : '#4fb286'
+  // 靶心圆（不可达时叠加红色 × 警示）
+  const color = isUnreachable ? '#e0564b' : isDraft ? '#f0a43a' : '#4fb286'
   ctx.strokeStyle = color
   ctx.lineWidth = 2
   ctx.beginPath()
   ctx.arc(gsx, gsy, 10, 0, Math.PI * 2)
   ctx.stroke()
-  ctx.beginPath()
-  ctx.arc(gsx, gsy, 3.5, 0, Math.PI * 2)
-  ctx.fillStyle = color
-  ctx.fill()
+  if (isUnreachable) {
+    ctx.beginPath()
+    ctx.moveTo(gsx - 5, gsy - 5)
+    ctx.lineTo(gsx + 5, gsy + 5)
+    ctx.moveTo(gsx + 5, gsy - 5)
+    ctx.lineTo(gsx - 5, gsy + 5)
+    ctx.stroke()
+  } else {
+    ctx.beginPath()
+    ctx.arc(gsx, gsy, 3.5, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+  }
 
   ctx.font = '600 10px Consolas, monospace'
   ctx.fillStyle = color
+  const labelPrefix = isUnreachable ? '不可达' : isDraft ? '预设目标' : '目标'
   ctx.fillText(
-    `${isDraft ? '预设目标' : '目标'} (${gx.toFixed(2)}, ${gy.toFixed(2)})`,
+    `${labelPrefix} (${gx.toFixed(2)}, ${gy.toFixed(2)})`,
     gsx + 12,
     gsy - 6
   )
+  ctx.restore()
+}
+
+function drawRouteOverlay(
+  ctx: CanvasRenderingContext2D,
+  robot: MapRobotView,
+  waypoints: Array<{ x: number; y: number; status: 'pending' | 'active' | 'reached' | 'skipped' | 'unreachable' | 'draft' }>,
+  loop: boolean,
+  isDraft: boolean,
+  width: number,
+  height: number
+): void {
+  if (waypoints.length === 0) return
+  ctx.save()
+
+  const screenPts = waypoints.map((wp) => worldToScreen(wp.x, wp.y, view, width, height))
+
+  // 草稿态从当前车辆出发连到第 1 个航点，便于直观预览整条线路
+  if (isDraft && robot.x !== null && robot.y !== null) {
+    const [rsx, rsy] = worldToScreen(robot.x, robot.y, view, width, height)
+    ctx.beginPath()
+    ctx.setLineDash([5, 5])
+    ctx.lineWidth = 1.6
+    ctx.strokeStyle = 'rgba(240, 164, 58, 0.7)'
+    ctx.moveTo(rsx, rsy)
+    ctx.lineTo(screenPts[0][0], screenPts[0][1])
+    ctx.stroke()
+    ctx.setLineDash([])
+  }
+
+  // 逐段绘制航点折线
+  for (let i = 0; i < screenPts.length - 1; i += 1) {
+    const a = screenPts[i]
+    const b = screenPts[i + 1]
+    const nextStatus = waypoints[i + 1].status
+    ctx.beginPath()
+    ctx.moveTo(a[0], a[1])
+    ctx.lineTo(b[0], b[1])
+    if (nextStatus === 'reached') {
+      ctx.setLineDash([])
+      ctx.lineWidth = 2.0
+      ctx.strokeStyle = 'rgba(79, 178, 134, 0.7)'
+    } else if (nextStatus === 'active') {
+      ctx.setLineDash([])
+      ctx.lineWidth = 2.4
+      ctx.strokeStyle = 'rgba(79, 178, 134, 0.95)'
+    } else if (nextStatus === 'unreachable') {
+      ctx.setLineDash([5, 4])
+      ctx.lineWidth = 2.0
+      ctx.strokeStyle = 'rgba(224, 86, 75, 0.9)'
+    } else if (nextStatus === 'skipped') {
+      ctx.setLineDash([4, 4])
+      ctx.lineWidth = 1.6
+      ctx.strokeStyle = 'rgba(160, 168, 180, 0.65)'
+    } else {
+      ctx.setLineDash([6, 4])
+      ctx.lineWidth = isDraft ? 2.0 : 1.8
+      ctx.strokeStyle = isDraft ? 'rgba(240, 164, 58, 0.9)' : 'rgba(76, 194, 214, 0.75)'
+    }
+    ctx.stroke()
+  }
+
+  // 循环巡航闭合虚线 (#N -> #1)
+  if (loop && screenPts.length >= 2) {
+    const last = screenPts[screenPts.length - 1]
+    const first = screenPts[0]
+    ctx.beginPath()
+    ctx.setLineDash([4, 4])
+    ctx.lineWidth = 1.5
+    ctx.strokeStyle = isDraft ? 'rgba(240, 164, 58, 0.65)' : 'rgba(79, 178, 134, 0.65)'
+    ctx.moveTo(last[0], last[1])
+    ctx.lineTo(first[0], first[1])
+    ctx.stroke()
+  }
+  ctx.setLineDash([])
+
+  // 绘制带序号的航点徽章
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  for (let i = 0; i < waypoints.length; i += 1) {
+    const wp = waypoints[i]
+    const [sx, sy] = screenPts[i]
+    let stroke = '#f0a43a'
+    let fill = 'rgba(15, 20, 28, 0.9)'
+    let textColor = '#f0a43a'
+    let text = String(i + 1)
+
+    if (wp.status === 'reached') {
+      stroke = '#4fb286'
+      fill = '#4fb286'
+      textColor = '#0b0e13'
+      text = '✓'
+    } else if (wp.status === 'active') {
+      stroke = '#4fb286'
+      fill = 'rgba(15, 24, 22, 0.95)'
+      textColor = '#4fb286'
+      ctx.beginPath()
+      ctx.arc(sx, sy, 14, 0, Math.PI * 2)
+      ctx.strokeStyle = 'rgba(79, 178, 134, 0.45)'
+      ctx.lineWidth = 2
+      ctx.stroke()
+    } else if (wp.status === 'pending') {
+      stroke = '#4cc2d6'
+      textColor = '#4cc2d6'
+    } else if (wp.status === 'skipped') {
+      stroke = '#9aa4b2'
+      textColor = '#9aa4b2'
+      text = '跳'
+    } else if (wp.status === 'unreachable') {
+      stroke = '#e0564b'
+      textColor = '#e0564b'
+      text = '×'
+    }
+
+    ctx.beginPath()
+    ctx.arc(sx, sy, 10, 0, Math.PI * 2)
+    ctx.fillStyle = fill
+    ctx.fill()
+    ctx.lineWidth = wp.status === 'active' ? 2.4 : 1.8
+    ctx.strokeStyle = stroke
+    ctx.stroke()
+
+    ctx.font = wp.status === 'active' ? 'bold 11px Consolas, monospace' : 'bold 10px Consolas, monospace'
+    ctx.fillStyle = textColor
+    ctx.fillText(text, sx, sy + 0.5)
+  }
+
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
   ctx.restore()
 }
 
@@ -471,10 +635,45 @@ function drawFrame(): void {
     drawNavPlan(ctx, r, width, height)
   }
   for (const r of ordered) {
-    if (r.navigation?.goal && (r.navigation.active || r.navigation.state === 'reached')) {
-      drawNavGoal(ctx, r, r.navigation.goal.x, r.navigation.goal.y, false, width, height)
-    } else if (r.isActive && props.draftGoal) {
-      drawNavGoal(ctx, r, props.draftGoal.x, props.draftGoal.y, true, width, height)
+    const activeRoute = r.navigation?.route
+    const isRunning = Boolean(r.navigation?.active)
+    const isResult =
+      r.navigation?.state === 'reached' || r.navigation?.state === 'unreachable'
+    const hideFinished = r.isActive && Boolean(props.hideFinishedRoute)
+
+    if (isRunning && activeRoute && activeRoute.waypoints.length > 0) {
+      drawRouteOverlay(ctx, r, activeRoute.waypoints, activeRoute.loop, false, width, height)
+    } else if (
+      r.isActive &&
+      !isRunning &&
+      props.draftWaypoints &&
+      props.draftWaypoints.length > 0
+    ) {
+      drawRouteOverlay(
+        ctx,
+        r,
+        props.draftWaypoints.map((p) => ({ x: p.x, y: p.y, status: 'draft' as const })),
+        Boolean(props.routeLoop),
+        true,
+        width,
+        height
+      )
+    } else if (r.isActive && !isRunning && props.draftGoal) {
+      drawNavGoal(ctx, r, props.draftGoal.x, props.draftGoal.y, 'draft', width, height)
+    } else if (isRunning && r.navigation?.goal) {
+      drawNavGoal(ctx, r, r.navigation.goal.x, r.navigation.goal.y, 'active', width, height)
+    } else if (!hideFinished && isResult && activeRoute && activeRoute.waypoints.length > 0) {
+      drawRouteOverlay(ctx, r, activeRoute.waypoints, activeRoute.loop, false, width, height)
+    } else if (!hideFinished && isResult && r.navigation?.goal) {
+      drawNavGoal(
+        ctx,
+        r,
+        r.navigation.goal.x,
+        r.navigation.goal.y,
+        r.navigation.state === 'unreachable' ? 'unreachable' : 'active',
+        width,
+        height
+      )
     }
   }
   for (const r of ordered) {
@@ -487,8 +686,14 @@ function tick(): void {
   rafId = requestAnimationFrame(tick)
 }
 
-function toggleMode(mode: 'goal' | 'obstacle'): void {
-  interactMode.value = interactMode.value === mode ? 'pan' : mode
+function toggleMode(mode: 'goal' | 'route' | 'obstacle'): void {
+  const next = interactMode.value === mode ? 'pan' : mode
+  interactMode.value = next
+  if (next === 'goal') {
+    emit('enter-goal-mode')
+  } else if (next === 'route') {
+    emit('enter-route-mode')
+  }
 }
 
 function onPointerDown(event: PointerEvent): void {
@@ -527,6 +732,8 @@ function onPointerUp(event: PointerEvent): void {
       const [wx, wy] = screenToWorld(sx, sy, view, rect.width, rect.height)
       if (interactMode.value === 'goal') {
         emit('pick-goal', Number(wx.toFixed(2)), Number(wy.toFixed(2)))
+      } else if (interactMode.value === 'route') {
+        emit('append-waypoint', Number(wx.toFixed(2)), Number(wy.toFixed(2)))
       } else if (interactMode.value === 'obstacle') {
         emit('add-obstacle', Number(wx.toFixed(2)), Number(wy.toFixed(2)))
       }
@@ -603,6 +810,30 @@ onBeforeUnmount(() => {
           @click="toggleMode('goal')"
         >
           {{ interactMode === 'goal' ? '选点中(点击地图)' : '点击选点' }}
+        </button>
+        <button
+          type="button"
+          class="tool-btn"
+          :class="{ 'tool-btn--warn': interactMode === 'route' }"
+          @click="toggleMode('route')"
+        >
+          {{ interactMode === 'route' ? '连点规划中(点击地图)' : '多点线路' }}
+        </button>
+        <button
+          v-if="(draftWaypoints?.length ?? 0) > 0"
+          type="button"
+          class="tool-btn"
+          @click="emit('undo-waypoint')"
+        >
+          撤销点
+        </button>
+        <button
+          v-if="canClearRoute"
+          type="button"
+          class="tool-btn"
+          @click="emit('clear-waypoints')"
+        >
+          清线路
         </button>
         <button
           v-if="activeIsMock"

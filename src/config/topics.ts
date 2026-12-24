@@ -51,10 +51,40 @@ export type NavStatus =
   | 'navigating'
   | 'avoiding'
   | 'reached'
+  | 'unreachable'
   | 'blocked'
   | 'stuck'
   | 'lidar_stale'
   | 'cancelled'
+
+export type UnreachableReason =
+  | 'goal_occupied'
+  | 'path_blocked_enclosed'
+  | 'corridor_too_narrow'
+  | 'no_progress_trap'
+
+export type WaypointStatus = 'pending' | 'active' | 'reached' | 'skipped' | 'unreachable'
+
+export interface WaypointItem {
+  x: number
+  y: number
+  yawDeg?: number | null
+}
+
+export interface RouteWaypointState extends WaypointItem {
+  status: WaypointStatus
+}
+
+export interface NavigationRouteState {
+  waypoints: RouteWaypointState[]
+  currentIndex: number
+  total: number
+  completedCount: number
+  skippedCount: number
+  loop: boolean
+  skipUnreachable: boolean
+  lap: number
+}
 
 export interface NavGoalRequest {
   mode?: NavMode
@@ -62,6 +92,9 @@ export interface NavGoalRequest {
   x: number
   y: number
   yawDeg?: number | null
+  waypoints?: WaypointItem[]
+  loop?: boolean
+  skipUnreachable?: boolean
   maxSpeed: number
   safetyDist: number
   avoidObstacles: boolean
@@ -71,7 +104,11 @@ export interface NavGoalRequest {
 export interface NavigationState {
   active: boolean
   mode?: NavMode
+  algorithm?: string
+  phase?: string
+  attemptCount?: number
   state: NavStatus
+  unreachableReason?: UnreachableReason | null
   goal: {
     mode?: NavMode
     frameId?: string
@@ -83,6 +120,7 @@ export interface NavigationState {
     avoidObstacles: boolean
     goalTolerance: number
   } | null
+  route?: NavigationRouteState | null
   distanceRemaining: number | null
   minObstacleDist: number | null
   steerAngleDeg: number

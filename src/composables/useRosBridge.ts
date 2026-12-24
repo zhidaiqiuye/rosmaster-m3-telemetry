@@ -108,7 +108,9 @@ const EMPTY_LIDAR: LidarScanData = {
 const DEFAULT_NAVIGATION: NavigationState = {
   active: false,
   state: 'idle',
+  unreachableReason: null,
   goal: null,
+  route: null,
   distanceRemaining: null,
   minObstacleDist: null,
   steerAngleDeg: 0,
@@ -467,6 +469,31 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
               })()
             : null
 
+        const routeTransformed =
+          nav.route
+            ? {
+                ...nav.route,
+                waypoints: nav.route.waypoints.map((wp) => {
+                  const [wx, wy] = applyPointOffset(
+                    wp.x,
+                    wp.y,
+                    offsetX,
+                    offsetY,
+                    offsetYawDeg
+                  )
+                  return {
+                    ...wp,
+                    x: wx,
+                    y: wy,
+                    yawDeg:
+                      wp.yawDeg !== null && wp.yawDeg !== undefined
+                        ? wp.yawDeg + offsetYawDeg
+                        : null
+                  }
+                })
+              }
+            : null
+
         const obstaclesTransformed = (r.status.mockObstacles ?? []).map((o) => {
           const [ox, oy] = applyPointOffset(o.x, o.y, offsetX, offsetY, offsetYawDeg)
           return { ...o, x: ox, y: oy }
@@ -497,7 +524,7 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
           plan,
           lidar: r.lidar,
           lidarYawOffsetDeg: r.config.lidarYawOffsetDeg ?? 0,
-          navigation: { ...nav, goal: navGoalTransformed },
+          navigation: { ...nav, goal: navGoalTransformed, route: routeTransformed },
           mockObstacles: obstaclesTransformed
         }
       })

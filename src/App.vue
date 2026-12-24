@@ -14,6 +14,7 @@ import TeleopPanel from '@/components/TeleopPanel.vue'
 import NavigationPanel from '@/components/NavigationPanel.vue'
 import { useRosBridge } from '@/composables/useRosBridge'
 import { useTeleop, type TeleopDirection } from '@/composables/useTeleop'
+import { applyPointOffset } from '@/utils/kinematics'
 import {
   TOPICS,
   type ControlScope,
@@ -86,7 +87,42 @@ const cameraOpen = ref(false)
 const topicsDrawerOpen = ref(false)
 const fleetDrawerOpen = ref(false)
 const draftGoal = ref<{ x: number; y: number } | null>(null)
+const draftWaypointsByRobot = ref<Record<string, Array<{ x: number; y: number }>>>({})
+const draftRouteLoop = ref(false)
+const navSubMode = ref<'single' | 'route'>('single')
+const hiddenRouteRunByRobot = ref<Record<string, boolean>>({})
 const prevNavStateByRobot: Record<string, NavStatus> = {}
+const prevRouteProgressByRobot: Record<
+  string,
+  { completed: number; skipped: number; lap: number }
+> = {}
+
+const activeDraftWaypoints = computed<Array<{ x: number; y: number }>>(
+  () => draftWaypointsByRobot.value[activeRobotId.value] ?? []
+)
+
+const draftGoalWorld = computed<{ x: number; y: number } | null>(() => {
+  const g = draftGoal.value
+  const cfg = activeRobot.value?.config
+  if (!g) return null
+  if (!cfg || (cfg.offsetX === 0 && cfg.offsetY === 0 && cfg.offsetYawDeg === 0)) {
+    return g
+  }
+  const [wx, wy] = applyPointOffset(g.x, g.y, cfg.offsetX, cfg.offsetY, cfg.offsetYawDeg)
+  return { x: wx, y: wy }
+})
+
+const activeDraftWaypointsWorld = computed<Array<{ x: number; y: number }>>(() => {
+  const cfg = activeRobot.value?.config
+  const list = activeDraftWaypoints.value
+  if (!cfg || (cfg.offsetX === 0 && cfg.offsetY === 0 && cfg.offsetYawDeg === 0)) {
+    return list
+  }
+  return list.map((p) => {
+    const [wx, wy] = applyPointOffset(p.x, p.y, cfg.offsetX, cfg.offsetY, cfg.offsetYawDeg)
+    return { x: wx, y: wy }
+  })
+})
 
 function playNavChime(kind: 'success' | 'error'): void {
   try {
@@ -121,13 +157,47 @@ watch(
       id: r.config.id,
       name: r.config.name,
       state: r.status.navigation?.state ?? 'idle',
-      message: r.status.navigation?.message ?? ''
+      message: r.status.navigation?.message ?? '',
+      route: r.status.navigation?.route ?? null
     })),
   (entries) => {
     for (const item of entries) {
       const prev = prevNavStateByRobot[item.id]
       prevNavStateByRobot[item.id] = item.state
       const wasRunning = prev === 'navigating' || prev === 'avoiding'
+
+      if (item.state === 'navigating' || item.state === 'avoiding') {
+        if (hiddenRouteRunByRobot.value[item.id]) {
+          hiddenRouteRunByRobot.value = {
+            ...hiddenRouteRunByRobot.value,
+            [item.id]: false
+          }
+        }
+      }
+
+      if (item.route && (item.state === 'navigating' || item.state === 'avoiding')) {
+        const prevProg = prevRouteProgressByRobot[item.id]
+        const curProg = {
+          completed: item.route.completedCount,
+          skipped: item.route.skippedCount,
+          lap: item.route.lap
+        }
+        prevRouteProgressByRobot[item.id] = curProg
+        if (prevProg && item.id === activeRobotId.value) {
+          if (curProg.lap > prevProg.lap) {
+            ElMessage.success(`${item.name} 已进入第 ${curProg.lap} 圈循环巡航`)
+          } else if (curProg.skipped > prevProg.skipped) {
+            ElMessage.warning(`${item.name} 已跳过不可达途经点，前往下一航点`)
+          } else if (curProg.completed > prevProg.completed) {
+            ElMessage.success(
+              `${item.name} 已抵达第 ${curProg.completed}/${item.route.total} 航点`
+            )
+          }
+        }
+      } else {
+        delete prevRouteProgressByRobot[item.id]
+      }
+
       if (!wasRunning) continue
       if (item.state === 'reached') {
         ElNotification.success({
@@ -140,6 +210,20 @@ watch(
         if (item.id === activeRobotId.value) {
           draftGoal.value = null
         }
+        if ((draftWaypointsByRobot.value[item.id]?.length ?? 0) > 0) {
+          draftWaypointsByRobot.value = {
+            ...draftWaypointsByRobot.value,
+            [item.id]: []
+          }
+        }
+      } else if (item.state === 'unreachable') {
+        ElNotification.error({
+          title: `${item.name} 路径不可达`,
+          message: item.message || '目标路径不可达，已安全停机',
+          duration: 6000,
+          position: 'top-right'
+        })
+        playNavChime('error')
       } else if (
         item.state === 'blocked' ||
         item.state === 'stuck' ||
@@ -276,8 +360,59 @@ function worldToActiveRobotLocal(wx: number, wy: number): { x: number; y: number
 }
 
 function onPickGoal(wx: number, wy: number): void {
+  navSubMode.value = 'single'
+  if (activeRobotId.value) {
+    hiddenRouteRunByRobot.value = {
+      ...hiddenRouteRunByRobot.value,
+      [activeRobotId.value]: true
+    }
+  }
   draftGoal.value = worldToActiveRobotLocal(wx, wy)
   ElMessage.info(`已拾取目标点 (${draftGoal.value.x.toFixed(2)}, ${draftGoal.value.y.toFixed(2)})`)
+}
+
+function setActiveDraftWaypoints(list: Array<{ x: number; y: number }>): void {
+  const rid = activeRobotId.value
+  if (!rid) return
+  draftWaypointsByRobot.value = {
+    ...draftWaypointsByRobot.value,
+    [rid]: list
+  }
+  if (list.length === 0) {
+    hiddenRouteRunByRobot.value = {
+      ...hiddenRouteRunByRobot.value,
+      [rid]: true
+    }
+  }
+}
+
+function onAppendWaypoint(wx: number, wy: number): void {
+  navSubMode.value = 'route'
+  if (activeRobotId.value) {
+    hiddenRouteRunByRobot.value = {
+      ...hiddenRouteRunByRobot.value,
+      [activeRobotId.value]: true
+    }
+  }
+  const pt = worldToActiveRobotLocal(wx, wy)
+  const next = [...activeDraftWaypoints.value, pt]
+  setActiveDraftWaypoints(next)
+  ElMessage.info(`已添加航点 #${next.length} (${pt.x.toFixed(2)}, ${pt.y.toFixed(2)})`)
+}
+
+function onUndoWaypoint(): void {
+  if (activeDraftWaypoints.value.length === 0) return
+  setActiveDraftWaypoints(activeDraftWaypoints.value.slice(0, -1))
+}
+
+function onClearWaypoints(): void {
+  setActiveDraftWaypoints([])
+  if (activeRobotId.value) {
+    hiddenRouteRunByRobot.value = {
+      ...hiddenRouteRunByRobot.value,
+      [activeRobotId.value]: true
+    }
+  }
 }
 
 async function onStartNav(req: NavGoalRequest): Promise<void> {
@@ -414,10 +549,18 @@ onMounted(() => start())
             :robots="mapRobots"
             :connected="isConnected"
             :expanded="mapExpanded"
-            :draft-goal="draftGoal"
+            :draft-goal="navSubMode === 'single' ? draftGoalWorld : null"
+            :draft-waypoints="navSubMode === 'route' ? activeDraftWaypointsWorld : []"
+            :route-loop="draftRouteLoop"
+            :hide-finished-route="Boolean(hiddenRouteRunByRobot[activeRobotId])"
             @clear-trail="onClearTrail"
             @toggle-expand="mapExpanded = !mapExpanded"
             @pick-goal="onPickGoal"
+            @append-waypoint="onAppendWaypoint"
+            @undo-waypoint="onUndoWaypoint"
+            @clear-waypoints="onClearWaypoints"
+            @enter-goal-mode="navSubMode = 'single'"
+            @enter-route-mode="navSubMode = 'route'"
             @add-obstacle="onAddObstacle"
             @clear-obstacles="onClearObstacles"
           >
@@ -452,9 +595,15 @@ onMounted(() => start())
           :navigation="activeNavigation"
           :lidar="lidar"
           :draft-goal="draftGoal"
+          :draft-waypoints="activeDraftWaypoints"
+          :route-loop="draftRouteLoop"
+          :nav-sub-mode="navSubMode"
           @start="onStartNav"
           @cancel="onCancelNav"
           @update-draft="(g) => (draftGoal = g)"
+          @update-waypoints="setActiveDraftWaypoints"
+          @update-route-loop="(v) => (draftRouteLoop = v)"
+          @update-submode="(m) => (navSubMode = m)"
         />
 
         <TeleopPanel

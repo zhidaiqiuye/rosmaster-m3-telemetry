@@ -364,6 +364,8 @@ class RobotSession:
             return False, f"{self.config.name} 正被其他操作占用，请先释放遥控或中止同步任务"
 
         if req.mode == "nav2":
+            if req.waypoints and len(req.waypoints) > 1:
+                return False, "多点线路规划仅支持「工作台无图避障」模式"
             if self.adapter is None:
                 return False, f"{self.config.name} 上游连接尚未就绪"
             self.guard.acquire("__nav2__")
@@ -385,10 +387,17 @@ class RobotSession:
         ):
             return False, f"{self.config.name} 未收到有效激光雷达 /scan 数据，拒绝盲开"
 
+        if req.waypoints and len(req.waypoints) >= 1:
+            wp0 = req.waypoints[0]
+            req = req.model_copy(update={"x": wp0.x, "y": wp0.y, "yawDeg": wp0.yawDeg})
+
         self.store.clear_plan()
         self.guard.acquire("__nav__")
         self.navigator.start(req)
         self.store.version += 1
+        if req.waypoints and (len(req.waypoints) > 1 or req.loop):
+            loop_txt = "（循环巡航）" if req.loop else ""
+            return True, f"{self.config.name} 开始多点线路导航（共 {len(req.waypoints)} 个航点{loop_txt}）"
         return True, f"{self.config.name} 开始自主导航至 ({req.x:.2f}, {req.y:.2f})"
 
     async def cancel_navigation(self, reason: str = "用户取消导航") -> bool:
@@ -462,8 +471,16 @@ class RobotSession:
                         lidar_yaw_offset_deg=self.config.lidarYawOffsetDeg,
                         speed_scale=self.config.speedScale,
                     )
+                    if res.plan_changed:
+                        if res.plan_points:
+                            self.store.set_local_plan(res.plan_points)
+                        else:
+                            self.store.clear_plan()
+                    if res.route_changed:
+                        self.store.version += 1
                     if res.finished:
                         self.guard.release("__nav__")
+                        self.store.clear_plan()
                         self.smoother.reset_zero()
                         self._zero_tail_remaining = 3
                         self.store.version += 1
