@@ -79,9 +79,23 @@ const SOURCE_SHORT: Record<UpstreamSource, string> = {
           <span class="car-name">{{ r.config.name }}</span>
           <span class="car-src">{{ SOURCE_SHORT[r.config.upstreamSource] }}</span>
           <span
-            v-if="r.status.cmdVelConflict"
+            v-if="r.status.nav2Ready"
+            class="nav2-badge"
+            title="已检测到车端 Nav2 导航节点（velocity_smoother / controller_server / behavior_server）就绪"
+          >
+            Nav2
+          </span>
+          <span
+            v-if="r.status.cmdVelConflict || r.status.odomConflict"
             class="conflict-badge"
-            :title="`检测到 /cmd_vel 存在其他发布者：${(r.status.cmdVelOtherPublishers ?? []).join(', ')}（可能串台或残留手柄节点）`"
+            :title="[
+              r.status.cmdVelConflict
+                ? `/cmd_vel 异常发布者：${(r.status.cmdVelOtherPublishers ?? []).join(', ')}`
+                : '',
+              r.status.odomConflict
+                ? `/odom 多发布者冲突：${(r.status.odomPublishers ?? []).join(', ')}`
+                : ''
+            ].filter(Boolean).join('；')"
           >
             冲突
           </span>
@@ -251,6 +265,15 @@ const SOURCE_SHORT: Record<UpstreamSource, string> = {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--text-muted);
+}
+
+.nav2-badge {
+  padding: 0 4px;
+  border-radius: 2px;
+  background: rgba(79, 178, 134, 0.16);
+  color: var(--status-ok, #4fb286);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .conflict-badge {

@@ -376,6 +376,7 @@ onMounted(() => start())
           :robot-name="activeRobot?.config.name ?? ''"
           :robot-color="activeRobot?.config.color ?? '#4CC2D6'"
           :connected="isConnected"
+          :nav2-ready="activeRobot?.status.nav2Ready ?? false"
           :navigation="activeNavigation"
           :lidar="lidar"
           :draft-goal="draftGoal"

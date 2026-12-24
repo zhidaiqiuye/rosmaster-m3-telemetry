@@ -123,6 +123,16 @@ def _ray_circle_hit(ox: float, oy: float, dx: float, dy: float, cx: float, cy: f
 
 log = logging.getLogger("m3-server.adapters")
 
+BENIGN_CMD_VEL_PUBLISHERS = (
+    "rosbridge",
+    "joy_ctrl",
+    "velocity_smoother",
+    "behavior_server",
+    "controller_server",
+    "twist_mux",
+)
+NAV2_PUBLISHER_HINTS = ("velocity_smoother", "controller_server", "behavior_server")
+
 
 class BaseAdapter(ABC):
     def __init__(self, store: TelemetryStore, config: ConnectionConfig) -> None:
@@ -132,6 +142,9 @@ class BaseAdapter(ABC):
         self.last_error: Optional[str] = None
         self.cmd_vel_conflict: bool = False
         self.cmd_vel_other_publishers: list[str] = []
+        self.nav2_ready: bool = False
+        self.odom_conflict: bool = False
+        self.odom_publishers: list[str] = []
         self.cmd_send_ms: float = 0.0
 
     async def set_camera_enabled(self, enabled: bool) -> None:
@@ -170,6 +183,9 @@ class BaseAdapter(ABC):
             "lastError": self.last_error,
             "cmdVelConflict": self.cmd_vel_conflict,
             "cmdVelOtherPublishers": list(self.cmd_vel_other_publishers),
+            "nav2Ready": self.nav2_ready,
+            "odomConflict": self.odom_conflict,
+            "odomPublishers": list(self.odom_publishers),
             "cmdSendMs": round(self.cmd_send_ms, 2),
         }
 
@@ -535,6 +551,9 @@ class UdpBridgeAdapter(BaseAdapter):
         await self.send_stop_burst()
 
 
+EKF_ODOM_HOLD_SEC = 5.0
+
+
 class RosbridgeUpstreamAdapter(BaseAdapter):
     """上游代理连接到车端标准 rosbridge_server WebSocket（零车端脚本改动）。"""
 
@@ -627,13 +646,19 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
 
     async def _subscribe_all(self) -> None:
         # 仅订阅核心轻量话题，避免未展示的相机视频流与高频 IMU 挤占 /cmd_vel 通道
-        subs = [
+        pose_mode = self.config.poseSource
+        subs: list[tuple[str, str, int, int]] = [
             ("/battery", "std_msgs/msg/Float32", 1000, 1),
-            ("/odom", "nav_msgs/msg/Odometry", 50, 1),
-            ("/odom_raw", "nav_msgs/msg/Odometry", 50, 1),
             ("/scan", "sensor_msgs/msg/LaserScan", 100, 1),
             ("/plan", "nav_msgs/msg/Path", 200, 1),
         ]
+        if pose_mode == "odom":
+            subs.append(("/odom", "nav_msgs/msg/Odometry", 50, 1))
+        elif pose_mode == "odom_raw":
+            subs.append(("/odom_raw", "nav_msgs/msg/Odometry", 50, 1))
+        else:
+            subs.append(("/odom", "nav_msgs/msg/Odometry", 50, 1))
+            subs.append(("/odom_raw", "nav_msgs/msg/Odometry", 50, 1))
         for topic, msg_type, throttle_rate, queue_length in subs:
             await self._send_json(
                 {
@@ -663,9 +688,18 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 "args": {"topic": "/cmd_vel"},
             }
         )
+        odom_probe_topic = "/odom_raw" if pose_mode == "odom_raw" else "/odom"
+        await self._send_json(
+            {
+                "op": "call_service",
+                "id": "check_odom_pubs",
+                "service": "/rosapi/publishers",
+                "args": {"topic": odom_probe_topic},
+            }
+        )
 
     async def _periodic_conflict_probe(self) -> None:
-        """每 5 秒复检一次 /cmd_vel 发布者，及时发现新加入车辆引起的 ROS_DOMAIN_ID 串台。"""
+        """每 5 秒复检一次 /cmd_vel 与 /odom 发布者，及时发现串台冲突及车端 Nav2 就绪状态。"""
         while self._running and self.connected:
             await asyncio.sleep(5.0)
             if not self._running or not self.connected:
@@ -679,6 +713,17 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                         "args": {"topic": "/cmd_vel"},
                     }
                 )
+                odom_probe_topic = (
+                    "/odom_raw" if self.config.poseSource == "odom_raw" else "/odom"
+                )
+                await self._send_json(
+                    {
+                        "op": "call_service",
+                        "id": "check_odom_pubs",
+                        "service": "/rosapi/publishers",
+                        "args": {"topic": odom_probe_topic},
+                    }
+                )
             except Exception:
                 break
 
@@ -689,11 +734,16 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             if isinstance(val, (int, float)):
                 self.store.update_battery(float(val), sender=sender)
         elif topic in ("/odom", "/odom_raw"):
+            pose_mode = self.config.poseSource
+            if pose_mode == "odom" and topic != "/odom":
+                return
+            if pose_mode == "odom_raw" and topic != "/odom_raw":
+                return
             now = time.monotonic()
             if topic == "/odom":
                 self._last_ekf_odom = now
-            elif now - self._last_ekf_odom < 1.0:
-                return  # /odom 活跃时优先使用 /odom
+            elif self._last_ekf_odom > 0.0 and (now - self._last_ekf_odom) < EKF_ODOM_HOLD_SEC:
+                return  # /odom 活跃保持窗口（5s）内忽略 /odom_raw，防止抖动回退造成位姿阶跃
             pose = (msg.get("pose") or {}).get("pose") or {}
             pos = pose.get("position") or {}
             ori = pose.get("orientation") or {}
@@ -789,10 +839,21 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         req_id = pkt.get("id")
         if req_id == "check_cmd_vel_pubs":
             values = pkt.get("values") or {}
-            pubs = values.get("publishers") or []
-            others = [str(p) for p in pubs if "rosbridge" not in str(p).lower()]
-            self.cmd_vel_other_publishers = others
-            self.cmd_vel_conflict = len(others) > 0
+            pubs = [str(p) for p in (values.get("publishers") or [])]
+            self.nav2_ready = any(
+                any(hint in p.lower() for hint in NAV2_PUBLISHER_HINTS) for p in pubs
+            )
+            unexpected = [
+                p for p in pubs if not any(b in p.lower() for b in BENIGN_CMD_VEL_PUBLISHERS)
+            ]
+            self.cmd_vel_other_publishers = unexpected
+            self.cmd_vel_conflict = len(unexpected) > 0
+            return
+        if req_id == "check_odom_pubs":
+            values = pkt.get("values") or {}
+            pubs = [str(p) for p in (values.get("publishers") or [])]
+            self.odom_publishers = pubs
+            self.odom_conflict = len(pubs) > 1
             return
         if req_id != "discover_topics":
             return

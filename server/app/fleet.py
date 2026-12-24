@@ -320,6 +320,7 @@ class RobotSession:
             or new_config.rosbridgePort != self.config.rosbridgePort
             or new_config.udpPort != self.config.udpPort
             or new_config.carCmdPort != self.config.carCmdPort
+            or new_config.poseSource != self.config.poseSource
         )
         self.config = new_config
         if not transport_changed:

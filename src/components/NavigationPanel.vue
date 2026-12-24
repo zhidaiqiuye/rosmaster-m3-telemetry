@@ -12,6 +12,7 @@ const props = defineProps<{
   robotName: string
   robotColor: string
   connected: boolean
+  nav2Ready?: boolean
   navigation: NavigationState
   lidar: LidarScanData
   draftGoal: { x: number; y: number } | null
@@ -201,7 +202,9 @@ function submitNav(): void {
             <option value="odom">odom（里程计坐标系）</option>
           </select>
         </label>
-        <span class="nav2-tip">下发 /goal_pose 由车端 Nav2 规划避障</span>
+        <span class="nav2-tip" :class="nav2Ready ? 'nav2-tip--ok' : 'nav2-tip--warn'">
+          {{ nav2Ready ? '● 车端 Nav2 就绪，下发 /goal_pose 自动规划避障' : '○ 未检测到车端 Nav2 节点' }}
+        </span>
       </div>
 
       <div class="metrics tabular">
@@ -371,6 +374,15 @@ function submitNav(): void {
   font-size: 11px;
   color: var(--text-muted);
   line-height: 1.35;
+}
+
+.nav2-tip--ok {
+  color: var(--status-ok, #4fb286);
+  font-weight: 500;
+}
+
+.nav2-tip--warn {
+  color: var(--status-warn, #f0a43a);
 }
 
 .coord-grid,

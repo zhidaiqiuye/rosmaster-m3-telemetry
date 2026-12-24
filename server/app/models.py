@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 UpstreamSource = Literal["mock", "rosbridge", "udp_bridge"]
 PoseSource = Literal["odom", "odom_raw", "integrate", "none"]
+PoseSourceMode = Literal["auto", "odom", "odom_raw"]
 CmdLoopHz = Literal[20, 50, 100]
 NavMode = Literal["local_vfh", "nav2"]
 
@@ -14,6 +15,7 @@ class ConnectionConfig(BaseModel):
     rosbridgePort: int = Field(default=9090, ge=1, le=65535)
     udpPort: int = Field(default=9000, ge=1, le=65535)
     carCmdPort: int = Field(default=9001, ge=1, le=65535)
+    poseSource: PoseSourceMode = "auto"
 
 
 class RobotConfig(BaseModel):
@@ -25,6 +27,7 @@ class RobotConfig(BaseModel):
     rosbridgePort: int = Field(default=9090, ge=1, le=65535)
     udpPort: int = Field(default=9000, ge=1, le=65535)
     carCmdPort: int = Field(default=9001, ge=1, le=65535)
+    poseSource: PoseSourceMode = "auto"
     offsetX: float = 0.0
     offsetY: float = 0.0
     offsetYawDeg: float = 0.0
@@ -39,6 +42,7 @@ class RobotConfig(BaseModel):
             rosbridgePort=self.rosbridgePort,
             udpPort=self.udpPort,
             carCmdPort=self.carCmdPort,
+            poseSource=self.poseSource,
         )
 
 
@@ -51,6 +55,7 @@ class RobotCreateRequest(BaseModel):
     rosbridgePort: int = Field(default=9090, ge=1, le=65535)
     udpPort: int = Field(default=9000, ge=1, le=65535)
     carCmdPort: int = Field(default=9001, ge=1, le=65535)
+    poseSource: PoseSourceMode = "auto"
     offsetX: float = 0.0
     offsetY: float = 0.0
     offsetYawDeg: float = 0.0

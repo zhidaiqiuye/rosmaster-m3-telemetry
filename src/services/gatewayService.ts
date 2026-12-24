@@ -32,6 +32,9 @@ export interface RobotStatusPayload {
   lastError: string | null
   cmdVelConflict?: boolean
   cmdVelOtherPublishers?: string[]
+  nav2Ready?: boolean
+  odomConflict?: boolean
+  odomPublishers?: string[]
   enabled: boolean
   control: ControlLeaseState
   navigation?: NavigationState

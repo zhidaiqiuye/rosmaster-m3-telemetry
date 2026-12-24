@@ -1,6 +1,7 @@
 """激光雷达避障自主导航单元测试（直达、正面绕障、被困停机、雷达超时保护与 REST API）。"""
 from __future__ import annotations
 
+import asyncio
 import math
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
-from app.adapters import MockCarAdapter  # noqa: E402
+from app.adapters import EKF_ODOM_HOLD_SEC, MockCarAdapter, RosbridgeUpstreamAdapter  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import ConnectionConfig, NavGoalRequest  # noqa: E402
 from app.navigator import LidarNavigator, downsample_laser_ranges  # noqa: E402
@@ -193,4 +194,123 @@ def test_nav2_mode_goal_plan_monitor_and_cancel() -> None:
 
         fleet_after = client.get("/api/fleet").json()
         assert fleet_after["robots"]["m3-01"]["data"]["plan"] == []
+
+
+def _odom_msg(x: float, y: float) -> dict:
+    return {
+        "pose": {
+            "pose": {
+                "position": {"x": x, "y": y, "z": 0.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            }
+        },
+        "twist": {
+            "twist": {
+                "linear": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
+            }
+        },
+    }
+
+
+def test_rosbridge_pose_source_lock_and_hold_window() -> None:
+    # 1. 锁定 odom：忽略 /odom_raw
+    s1 = TelemetryStore()
+    a1 = RosbridgeUpstreamAdapter(s1, ConnectionConfig(upstreamSource="rosbridge", poseSource="odom"))
+    a1._handle_publish("/odom_raw", _odom_msg(9.9, 9.9))
+    assert s1.odom["x"] is None
+    a1._handle_publish("/odom", _odom_msg(1.2, 0.3))
+    assert s1.odom["x"] == 1.2 and s1.odom["source"] == "odom"
+
+    # 2. 锁定 odom_raw：忽略 /odom
+    s2 = TelemetryStore()
+    a2 = RosbridgeUpstreamAdapter(
+        s2, ConnectionConfig(upstreamSource="rosbridge", poseSource="odom_raw")
+    )
+    a2._handle_publish("/odom", _odom_msg(5.5, 5.5))
+    assert s2.odom["x"] is None
+    a2._handle_publish("/odom_raw", _odom_msg(0.4, 0.2))
+    assert s2.odom["x"] == 0.4 and s2.odom["source"] == "odom_raw"
+
+    # 3. auto 模式：/odom 活跃保持 5s 内不会因短时抖动回退到 /odom_raw
+    s3 = TelemetryStore()
+    a3 = RosbridgeUpstreamAdapter(s3, ConnectionConfig(upstreamSource="rosbridge", poseSource="auto"))
+    a3._handle_publish("/odom", _odom_msg(1.0, 0.0))
+    # 模拟 /odom 抖动 2.5s（仍小于 5.0s 保持窗口）
+    a3._last_ekf_odom -= 2.5
+    a3._handle_publish("/odom_raw", _odom_msg(0.0, 0.5))
+    assert s3.odom["x"] == 1.0 and s3.odom["source"] == "odom"
+
+    # 超过 5.0s 保持窗口后才允许回退到 /odom_raw
+    a3._last_ekf_odom -= EKF_ODOM_HOLD_SEC
+    a3._handle_publish("/odom_raw", _odom_msg(0.0, 0.5))
+    assert s3.odom["x"] == 0.0 and s3.odom["source"] == "odom_raw"
+
+
+def test_rosbridge_cmd_vel_and_odom_conflict_detection() -> None:
+    store = TelemetryStore()
+    adapter = RosbridgeUpstreamAdapter(
+        store, ConnectionConfig(upstreamSource="rosbridge", poseSource="odom")
+    )
+
+    # 1. 常规手柄 + Nav2 节点不应触发假冲突，且应识别 nav2_ready=True
+    asyncio.run(
+        adapter._handle_service_response(
+            {
+                "result": True,
+                "id": "check_cmd_vel_pubs",
+                "values": {
+                    "publishers": [
+                        "/rosbridge_websocket",
+                        "/joy_ctrl",
+                        "/velocity_smoother",
+                        "/behavior_server",
+                    ]
+                },
+            }
+        )
+    )
+    assert adapter.nav2_ready is True
+    assert adapter.cmd_vel_conflict is False
+    assert adapter.cmd_vel_other_publishers == []
+
+    # 2. 出现未知发布者时应准确标记 cmd_vel_conflict=True
+    asyncio.run(
+        adapter._handle_service_response(
+            {
+                "result": True,
+                "id": "check_cmd_vel_pubs",
+                "values": {"publishers": ["/rosbridge_websocket", "/other_car_teleop"]},
+            }
+        )
+    )
+    assert adapter.cmd_vel_conflict is True
+    assert adapter.cmd_vel_other_publishers == ["/other_car_teleop"]
+
+    # 3. /odom 发布者冲突检测
+    asyncio.run(
+        adapter._handle_service_response(
+            {
+                "result": True,
+                "id": "check_odom_pubs",
+                "values": {"publishers": ["/ekf_node", "/other_ekf_node"]},
+            }
+        )
+    )
+    assert adapter.odom_conflict is True
+    assert adapter.odom_publishers == ["/ekf_node", "/other_ekf_node"]
+
+    asyncio.run(
+        adapter._handle_service_response(
+            {
+                "result": True,
+                "id": "check_odom_pubs",
+                "values": {"publishers": ["/ekf_node"]},
+            }
+        )
+    )
+    assert adapter.odom_conflict is False
+    assert adapter.odom_publishers == ["/ekf_node"]
+
+
 

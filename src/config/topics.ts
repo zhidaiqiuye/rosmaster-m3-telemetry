@@ -14,6 +14,7 @@ export interface TopicSpec {
 export type TransportMode = 'gateway' | 'direct-rosbridge'
 export type UpstreamSource = 'mock' | 'rosbridge' | 'udp_bridge'
 export type PoseSource = 'odom' | 'odom_raw' | 'integrate' | 'none'
+export type PoseSourceMode = 'auto' | 'odom' | 'odom_raw'
 export type ControlScope = 'single' | 'group'
 
 export interface RobotConfig {
@@ -25,6 +26,7 @@ export interface RobotConfig {
   rosbridgePort: number
   udpPort: number
   carCmdPort: number
+  poseSource?: PoseSourceMode
   offsetX: number
   offsetY: number
   offsetYawDeg: number

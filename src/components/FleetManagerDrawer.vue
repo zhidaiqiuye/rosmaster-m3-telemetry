@@ -2,7 +2,12 @@
 import { reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { RobotRuntimeState } from '@/composables/useRosBridge'
-import { ROBOT_COLOR_PRESETS, type RobotConfig, type UpstreamSource } from '@/config/topics'
+import {
+  ROBOT_COLOR_PRESETS,
+  type PoseSourceMode,
+  type RobotConfig,
+  type UpstreamSource
+} from '@/config/topics'
 
 const props = defineProps<{
   open: boolean
@@ -30,6 +35,7 @@ const form = reactive<Omit<RobotConfig, 'id'>>({
   rosbridgePort: 9090,
   udpPort: 9000,
   carCmdPort: 9001,
+  poseSource: 'auto' as PoseSourceMode,
   offsetX: 0,
   offsetY: 0,
   offsetYawDeg: 0,
@@ -55,6 +61,7 @@ function prepareAdd(): void {
   form.rosbridgePort = 9090
   form.udpPort = 9000
   form.carCmdPort = 9001
+  form.poseSource = 'auto'
   form.offsetX = 0
   form.offsetY = Number(((idx - 1) * 0.6).toFixed(2))
   form.offsetYawDeg = 0
@@ -73,6 +80,7 @@ function startEdit(robot: RobotRuntimeState): void {
     rosbridgePort: robot.config.rosbridgePort,
     udpPort: robot.config.udpPort,
     carCmdPort: robot.config.carCmdPort,
+    poseSource: robot.config.poseSource ?? 'auto',
     offsetX: robot.config.offsetX,
     offsetY: robot.config.offsetY,
     offsetYawDeg: robot.config.offsetYawDeg,
@@ -97,6 +105,7 @@ async function submitForm(): Promise<void> {
       rosbridgePort: Number(form.rosbridgePort) || 9090,
       udpPort: Number(form.udpPort) || 9000,
       carCmdPort: Number(form.carCmdPort) || 9001,
+      poseSource: form.poseSource ?? 'auto',
       offsetX: Number(form.offsetX) || 0,
       offsetY: Number(form.offsetY) || 0,
       offsetYawDeg: Number(form.offsetYawDeg) || 0,
@@ -251,6 +260,14 @@ function saveOrigin(): void {
               </div>
             </div>
 
+            <label class="field">
+              <span>位姿源锁定 (防 /odom 跳变)</span>
+              <select v-model="form.poseSource" class="input">
+                <option value="auto">自动（优先 /odom，5s 抗抖动）</option>
+                <option value="odom">锁定 /odom（EKF 融合）</option>
+                <option value="odom_raw">锁定 /odom_raw（底盘原始）</option>
+              </select>
+            </label>
             <label class="field">
               <span>初始偏移 X (m)</span>
               <input v-model.number="form.offsetX" type="number" step="0.1" class="input" />
