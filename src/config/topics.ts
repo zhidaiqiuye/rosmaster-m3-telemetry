@@ -162,8 +162,8 @@ export const TOPICS = {
   camera: {
     key: 'camera',
     label: '摄像头',
-    name: '/camera/rgb/image_raw/compressed',
-    messageType: 'sensor_msgs/msg/CompressedImage',
+    name: '/stream.mjpg',
+    messageType: 'multipart/x-mixed-replace',
     throttleRate: 150,
     queueLength: 1
   }

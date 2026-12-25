@@ -4,10 +4,12 @@ from pydantic import BaseModel, Field
 
 UpstreamSource = Literal["mock", "rosbridge", "udp_bridge"]
 PoseSource = Literal["odom", "odom_raw", "integrate", "none"]
+OdomSource = Literal["auto", "odom", "odom_raw"]
 CmdLoopHz = Literal[20, 50, 100]
 
 
 class ConnectionConfig(BaseModel):
+    odomSource: OdomSource = "auto"
     upstreamSource: UpstreamSource = "mock"
     carHost: str = "10.120.83.211"
     rosbridgePort: int = Field(default=9090, ge=1, le=65535)
@@ -15,7 +17,14 @@ class ConnectionConfig(BaseModel):
     carCmdPort: int = Field(default=9001, ge=1, le=65535)
 
 
+class MapPose(BaseModel):
+    x: float = Field(allow_inf_nan=False, ge=-10000, le=10000)
+    y: float = Field(allow_inf_nan=False, ge=-10000, le=10000)
+    yawDeg: float = Field(allow_inf_nan=False, ge=-360, le=360)
+
+
 class RobotConfig(BaseModel):
+    odomSource: OdomSource = "auto"
     id: str = Field(min_length=1, max_length=32)
     name: str = Field(min_length=1, max_length=32)
     color: str = "#4CC2D6"
@@ -32,6 +41,7 @@ class RobotConfig(BaseModel):
 
     def to_connection_config(self) -> ConnectionConfig:
         return ConnectionConfig(
+            odomSource=self.odomSource,
             upstreamSource=self.upstreamSource,
             carHost=self.carHost,
             rosbridgePort=self.rosbridgePort,
@@ -41,6 +51,7 @@ class RobotConfig(BaseModel):
 
 
 class RobotCreateRequest(BaseModel):
+    odomSource: OdomSource = "auto"
     id: Optional[str] = None
     name: str = Field(min_length=1, max_length=32)
     color: str = "#4CC2D6"
@@ -75,6 +86,10 @@ class Waypoint(BaseModel):
 
 
 class ClientControlMessage(BaseModel):
+    avoidance: bool = True
+    speed: float = Field(default=0.25, ge=0.05, le=0.25, allow_inf_nan=False)
+    origin: Optional[Waypoint] = None
+    fault: Optional[Literal["stale", "jump", "blocked"]] = None
     points: Optional[list[Waypoint]] = Field(default=None, min_length=1, max_length=64)
     type: Literal[
         "teleop_acquire",
@@ -87,6 +102,7 @@ class ClientControlMessage(BaseModel):
         "halt_all",
         "navigate",
         "nav_pulse",
+        "demo_fault",
         "ping",
     ]
     x: Optional[float] = Field(default=None, allow_inf_nan=False)

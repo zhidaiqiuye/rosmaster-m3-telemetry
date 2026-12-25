@@ -56,10 +56,11 @@ const {
   acquireTeleop,
   releaseTeleop,
   navigate,
+  demoFault,
   cancelNavigation,
   startSyncMission,
   stopSyncMission,
-  setActiveCameraEnabled,
+  watchCamera,
   addRobot,
   updateRobot,
   deleteRobot,
@@ -119,15 +120,13 @@ watch(
   }
 )
 
-watch(cameraOpen, (open) => {
-  void setActiveCameraEnabled(open)
-})
-
-watch(activeRobotId, (nextId, prevId) => {
-  if (cameraOpen.value && prevId && nextId && prevId !== nextId) {
-    void setActiveCameraEnabled(true)
-  }
-})
+watch([cameraOpen, activeRobotId, isConnected, () => activeRobot.value?.config.upstreamSource],
+  ([open, id, connected, source], _, cleanup) => {
+    if (open && id && connected && source === 'rosbridge') {
+      const stop = watchCamera(id)
+      if (stop) cleanup(stop)
+    }
+  })
 
 function onSelectRobot(robotId: string): void {
   if (controlScope.value === 'single' && teleop.state.armed) {
@@ -262,9 +261,11 @@ onMounted(() => start())
         <div class="main__map" :class="{ 'main__map--expanded': mapExpanded }">
           <OdometryMap
             :robots="mapRobots"
+            :calibrate="bridge.calibratePose"
             :status="activeRobot?.status"
             :can-navigate="controlScope === 'single' && !teleop.state.armed && !mission.active"
             @navigate="navigate"
+            @demo-fault="demoFault"
             @cancel-navigation="cancelNavigation"
             :connected="isConnected"
             :expanded="mapExpanded"
@@ -275,6 +276,7 @@ onMounted(() => start())
               <CameraPanel
                 v-if="cameraOpen"
                 :src="camera.src"
+                :supported="activeRobot?.config.upstreamSource === 'rosbridge'"
                 :format="camera.format"
                 :fps="camera.fps"
                 :received-at="camera.receivedAt"

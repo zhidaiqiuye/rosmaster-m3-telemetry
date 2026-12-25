@@ -20,8 +20,34 @@ export interface ControlLeaseState {
 
 export interface Waypoint { x: number; y: number }
 
+export type DemoFault = 'blocked' | 'jump' | 'stale'
+export type Run = NonNullable<RobotStatusPayload['navigation']>
 export interface RobotStatusPayload {
+  onboard?: { error: string | null; directMode?: boolean; stopMargin?: number | null; rectangularPlan?: boolean; fixedRoute?: boolean; edgeStopOnly?: boolean; startMargin?: number | null; heartbeatGrace?: number | null } | null
+  laser?: { blind: [number, number][]; closest: number | null; points: [number, number][]; frame: string; error: string | null } | null
+  canCalibrate?: boolean
   navigation?: {
+    avoidance?: boolean
+    path?: Waypoint[]
+    replans?: number
+    speed: number
+    runId: string
+    robotId: string
+    source: string
+    outcome: 'running' | 'success' | 'cancelled' | 'fault'
+    injected?: DemoFault
+    origin: Waypoint
+    actualStart: Waypoint
+    planned: Waypoint
+    actual: Waypoint
+    deviation: number
+    samples: number
+    rmse: number
+    peak: number
+    elapsed: number
+    schedule: number[]
+    planIndex: number
+    arrivals: { actual: Waypoint; time: number; delay: number; error: number }[]
     points: Waypoint[]
     index: number
     active: boolean
@@ -343,8 +369,12 @@ export class GatewayService {
     this.sendJson({ type: 'group_cmd_vel', robotIds, vx, vy, wz })
   }
 
-  navigate(robotId: string, points: Waypoint[]): void {
-    this.sendJson({ type: 'navigate', robotId, points })
+  demoFault(robotId: string, fault: DemoFault): void {
+    this.sendJson({ type: 'demo_fault', robotId, fault })
+  }
+
+  navigate(robotId: string, points: Waypoint[], speed: number, origin?: Waypoint, avoidance = true): void {
+    this.sendJson({ type: 'navigate', robotId, points, speed, origin, avoidance })
   }
 
   navPulse(robotId: string): void {
@@ -383,9 +413,25 @@ export class GatewayService {
     if (!res.ok) throw new Error(`中止任务失败 (HTTP ${res.status})`)
   }
 
+  async calibratePose(id: string, pose: { x: number; y: number; yawDeg: number }) {
+    const res = await fetch(this.httpBase + '/api/fleet/robots/' + encodeURIComponent(id) + '/pose', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pose)
+    })
+    if (!res.ok) {
+      const error = await res.json()
+      throw new Error(typeof error.detail === 'string' ? error.detail : '请检查位置和角度')
+    }
+  }
+
+  private cameraViewer = Math.random().toString(36).slice(2)
+
+  cameraUrl(id: string, frame: string) {
+    return this.httpBase + '/api/fleet/robots/' + encodeURIComponent(id) + '/camera.mjpg?t=' + encodeURIComponent(frame)
+  }
+
   async setRobotCamera(robotId: string, enabled: boolean): Promise<void> {
     const res = await fetch(
-      `${this.httpBase}/api/fleet/robots/${encodeURIComponent(robotId)}/camera?enabled=${enabled ? 'true' : 'false'}`,
+      `${this.httpBase}/api/fleet/robots/${encodeURIComponent(robotId)}/camera?viewer=${this.cameraViewer}&enabled=${enabled ? 'true' : 'false'}`,
       { method: 'POST' }
     )
     if (!res.ok) throw new Error(`切换相机订阅失败 (HTTP ${res.status})`)

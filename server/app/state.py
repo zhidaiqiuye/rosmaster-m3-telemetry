@@ -58,7 +58,7 @@ DEFAULT_TOPICS = (
     ("battery", "电池电压", "/battery", "std_msgs/msg/Float32"),
     ("odom", "里程计", "/odom_raw", "nav_msgs/msg/Odometry"),
     ("imu", "IMU 惯导", "/imu/data_raw", "sensor_msgs/msg/Imu"),
-    ("camera", "摄像头", "/camera/rgb/image_raw/compressed", "sensor_msgs/msg/CompressedImage"),
+    ("camera", "摄像头", "/stream.mjpg", "multipart/x-mixed-replace"),
 )
 
 
@@ -74,6 +74,8 @@ class TelemetryStore:
     ) -> None:
         self.upload = UploadStats()
         self.odom_at = None
+        self.odom_stamp = None
+        self.stationary_since = None
         self._clock = clock
         self._wall_ms = wall_ms
         self.trail: deque[list[float]] = deque(maxlen=trail_maxlen)
@@ -141,6 +143,8 @@ class TelemetryStore:
         self._last_xy = None
         self.upload = UploadStats()
         self.odom_at = None
+        self.odom_stamp = None
+        self.stationary_since = None
         self.odom = {
             "x": None,
             "y": None,
@@ -221,13 +225,22 @@ class TelemetryStore:
         vy: float,
         wz: float,
         source: str = "odom_raw",
+        stamp: Optional[float] = None,
         topic_name: Optional[str] = None,
         sender: Optional[str] = None,
     ) -> None:
         ts = self._wall_ms()
         if not all(math.isfinite(v) for v in (x, y, yaw, vx, vy, wz)):
             return
-        self.odom_at = self._clock()
+        now = self._clock()
+        if math.hypot(vx, vy) > 0.01 or abs(wz) > 0.03 or source == "integrate":
+            self.stationary_since = None
+        elif (self.stationary_since is None or self.odom_at is None or now - self.odom_at > 0.35
+              or self.odom["source"] != source or math.hypot(x-self.odom["x"], y-self.odom["y"]) > 0.01
+              or abs(wrap_angle(yaw-self.odom["yaw"])) > 0.03):
+            self.stationary_since = now
+        self.odom_at = now
+        self.odom_stamp = stamp
         self.odom = {
             "x": x,
             "y": y,
@@ -283,17 +296,8 @@ class TelemetryStore:
         self._mark_topic("imu")
         self._touch_rx(sender)
 
-    def update_camera(
-        self,
-        *,
-        data_b64: str,
-        fmt: str = "jpeg",
-        topic_name: Optional[str] = None,
-        sender: Optional[str] = None,
-    ) -> None:
+    def update_camera(self, *, topic_name: str) -> None:
         ts = self._wall_ms()
-        fmt_low = fmt.lower()
-        mime = "image/png" if "png" in fmt_low else "image/jpeg"
         self._camera_stamps.append(ts)
         fps = 0
         if len(self._camera_stamps) >= 2:
@@ -301,13 +305,13 @@ class TelemetryStore:
             if span > 0:
                 fps = round((len(self._camera_stamps) - 1) * 1000 / span)
         self.camera = {
-            "src": f"data:{mime};base64,{data_b64}",
-            "format": fmt_low,
+            "src": self.camera["src"] or str(ts),
+            "format": "MJPEG",
             "fps": fps,
             "receivedAt": ts,
         }
         self._mark_topic("camera", name=topic_name)
-        self._touch_rx(sender)
+        self.version += 1
 
     def update_cmd_echo(self, vx: float, vy: float, wz: float) -> None:
         self.cmd_echo = {"vx": vx, "vy": vy, "wz": wz, "receivedAt": self._wall_ms()}

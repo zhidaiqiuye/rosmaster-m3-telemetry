@@ -4,6 +4,7 @@ import type { TopicHealth } from '@/composables/useRosBridge'
 
 const props = defineProps<{
   src: string | null
+  supported: boolean
   format: string
   fps: number
   receivedAt: number | null
@@ -19,11 +20,18 @@ const emit = defineEmits<{
 
 const large = ref(false)
 
-const hasFrame = computed(() => props.src !== null)
+const retryAt = ref(0)
+const streamUrl = computed(() => props.src ? props.src + '&retry=' + retryAt.value : '')
+function retryStream() {
+  retryAt.value = Date.now() + 2000
+}
+const hasFrame = computed(() => props.src !== null && props.now >= retryAt.value)
 
 const hint = computed(() => {
+  if (!props.supported) return '请选用 rosbridge 接入实车'
   if (!props.connected) return '未连接'
-  if (props.health === 'missing') return '车端未发布相机话题'
+  if (props.now < retryAt.value) return '视频断流，正在重连'
+  if (props.health === 'missing') return '请检查车端相机和 MJPEG 服务（8081），正在重试'
   return '等待图像帧'
 })
 </script>
@@ -32,7 +40,7 @@ const hint = computed(() => {
   <section class="pip" :class="{ 'pip--large': large }" aria-label="摄像头画中画预览">
     <header class="pip__head">
       <div class="pip__title-wrap">
-        <span class="pip__title">相机预览</span>
+        <span class="pip__title" :title="topicName">彩色相机</span>
         <span v-if="hasFrame" class="pip__fps tabular">{{ fps }} fps</span>
       </div>
       <div class="pip__actions">
@@ -46,7 +54,7 @@ const hint = computed(() => {
     </header>
 
     <div class="pip__frame">
-      <img v-if="hasFrame" class="pip__img" :src="src ?? ''" alt="小车摄像头实时画面" />
+      <img v-if="hasFrame" class="pip__img" :src="streamUrl" @error="retryStream" alt="小车摄像头实时画面" />
       <div v-else class="pip__empty">
         <span class="pip__empty-title">无视频信号</span>
         <span class="pip__empty-hint">{{ hint }}</span>
@@ -59,6 +67,7 @@ const hint = computed(() => {
 <style scoped>
 .pip {
   width: 268px;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   background: var(--surface-elevated);

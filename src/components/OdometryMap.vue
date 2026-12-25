@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import type { RobotStatusPayload, Waypoint } from '@/services/gatewayService'
+import TrialResults from './TrialResults.vue'
+import type { RobotStatusPayload, Waypoint, DemoFault, Run } from '@/services/gatewayService'
 import type { MapRobotView } from '@/composables/useRosBridge'
 import { useTheme } from '@/composables/useTheme'
 import { niceGridStep, screenToWorld, worldToScreen, type MapView } from '@/utils/kinematics'
 
-const CAR_LENGTH_M = 0.32
-const CAR_WIDTH_M = 0.26
+const CAR_LENGTH_M = 0.25
+const CAR_WIDTH_M = 0.20
 const DISTANCE_RINGS_M = [0.5, 1.0, 2.0]
 
 const props = defineProps<{
   status?: RobotStatusPayload
+  calibrate: (id: string, pose: { x: number; y: number; yawDeg: number }) => Promise<void>
   canNavigate: boolean
   robots: MapRobotView[]
   connected: boolean
@@ -18,7 +20,8 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'navigate', points: Waypoint[]): void
+  (e: 'navigate', points: Waypoint[], speed: number, origin?: Waypoint, avoidance?: boolean): void
+  (e: 'demo-fault', fault: DemoFault): void
   (e: 'cancel-navigation'): void
   (e: 'clear-trail', all: boolean): void
   (e: 'toggle-expand'): void
@@ -62,19 +65,85 @@ const activeRobot = computed(
   () => props.robots.find((r) => r.isActive) ?? props.robots[0] ?? null
 )
 
+const speed = ref(0.2)
+const avoidance = ref(true)
+const laser = computed(() => props.status?.laser)
+const onboard = computed(() => props.status?.onboard)
+const stopMargin = computed(() => onboard.value ? onboard.value.stopMargin : .05)
+const protectedMode = computed(() => nav.value?.active ? !!nav.value.avoidance : avoidance.value)
+const laserError = computed(() => {
+  if (props.status?.upstreamSource === 'udp_bridge') return 'UDP 无雷达，请使用 rosbridge'
+  if (!props.status?.upstreamConnected) return '等待雷达连接'
+  if (onboard.value) return onboard.value.error
+  return laser.value ? laser.value.error : '等待 /scan'
+})
+watch([() => activeRobot.value?.id, () => !!onboard.value], () => { avoidance.value = true })
+const resultsOpen = ref(false)
+const origin = ref<Waypoint>()
 const picking = ref(false)
 const draft = ref<Waypoint[]>([])
 const nav = computed(() => props.status?.navigation)
 const upload = computed(() => props.status?.upload)
 const ready = computed(() => props.connected && props.canNavigate && props.status?.online &&
   !props.status?.control.holderId && !props.status?.cmdVelConflict && activeHasPose.value)
+const editing = ref(false)
+const saving = ref(false)
+const editError = ref('')
+const pose = reactive({ x: 0, y: 0, yawDeg: 0 })
+const editable = computed(() => props.connected && props.canNavigate && !nav.value?.active &&
+  props.status?.canCalibrate && activeHasPose.value)
+const validPose = computed(() => Object.values(pose).every(Number.isFinite) &&
+  Math.abs(pose.yawDeg) <= 360 && Math.max(Math.abs(pose.x), Math.abs(pose.y)) <= 10000)
+function editPose() {
+  const r = activeRobot.value
+  if (!editable.value || r?.x == null || r.y == null || r.yaw == null) return
+  resetPick()
+  Object.assign(pose, { x: +r.x.toFixed(4), y: +r.y.toFixed(4), yawDeg: +(r.yaw * 180 / Math.PI).toFixed(2) })
+  editing.value = true
+  editError.value = ''
+}
+async function savePose() {
+  const id = activeRobot.value?.id
+  if (!id || !editable.value || !validPose.value || saving.value) return
+  saving.value = true
+  try {
+    await props.calibrate(id, { ...pose })
+    editing.value = false
+  } catch (err) {
+    editError.value = err instanceof Error ? err.message : '保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+watch([() => activeRobot.value?.id, () => props.status?.control.holderId, () => nav.value?.active], () => { editing.value = false })
 function resetPick() {
+  origin.value = undefined
   picking.value = false
   draft.value = []
 }
 
+function replay(run: Run) {
+  resetPick()
+  origin.value = { ...run.origin }
+  draft.value = run.points.map(p => ({ ...p }))
+  picking.value = true
+  resultsOpen.value = false
+}
+const startDistance = computed(() => {
+  const r = activeRobot.value
+  if (!origin.value || r?.x == null || r.y == null) return 0
+  return Math.hypot(origin.value.x - r.x, origin.value.y - r.y)
+})
+function demoRoute() {
+  const r = activeRobot.value
+  if (r?.x == null || r.y == null || props.status?.upstreamSource !== 'mock') return
+  const {x, y} = r
+  draft.value = [{ x:x + 0.45, y }, {x:x + 0.45, y:y + 0.35}, {x, y}]
+  picking.value = true
+}
 function escapeGoal(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
+  editing.value = false
   if (nav.value?.active && nav.value.mine) emit('cancel-navigation')
   resetPick()
 }
@@ -207,8 +276,8 @@ function drawRobotBody(
     ctx.restore()
   }
 
-  const carL = Math.max(CAR_LENGTH_M * view.scale, 22)
-  const carW = Math.max(CAR_WIDTH_M * view.scale, 16)
+  const carL = CAR_LENGTH_M * view.scale
+  const carW = CAR_WIDTH_M * view.scale
   const vx = robot.vx ?? 0
   const vy = robot.vy ?? 0
 
@@ -231,11 +300,12 @@ function drawRobotBody(
   const wl = carL * 0.28
   const ww = carW * 0.2
   ctx.fillStyle = palette.carWheel
+  const wheelY = (carW - ww) / 2
   const wheelOffsets: Array<[number, number]> = [
-    [carL / 2 - wl / 2, carW / 2],
-    [carL / 2 - wl / 2, -carW / 2],
-    [-carL / 2 + wl / 2, carW / 2],
-    [-carL / 2 + wl / 2, -carW / 2]
+    [carL / 2 - wl / 2, wheelY],
+    [carL / 2 - wl / 2, -wheelY],
+    [-carL / 2 + wl / 2, wheelY],
+    [-carL / 2 + wl / 2, -wheelY]
   ]
   for (const [wx, wy] of wheelOffsets) {
     ctx.fillRect(wx - wl / 2, wy - ww / 2, wl, ww)
@@ -243,13 +313,15 @@ function drawRobotBody(
 
   ctx.fillStyle = robot.color
   ctx.strokeStyle = robot.isActive ? palette.textPrimary : palette.carStroke
-  ctx.lineWidth = robot.isActive ? 2 : 1.2
-  ctx.fillRect(-carL / 2, -carW / 2 + ww / 2, carL, carW - ww)
-  ctx.strokeRect(-carL / 2, -carW / 2 + ww / 2, carL, carW - ww)
+  const stroke = Math.min(robot.isActive ? 2 : 1.2, carW * 0.08)
+  ctx.lineWidth = stroke
+  const bodyW = carW - 2 * ww
+  ctx.fillRect(-carL / 2, -bodyW / 2, carL, bodyW)
+  ctx.strokeRect((stroke - carL) / 2, (stroke - bodyW) / 2, carL - stroke, bodyW - stroke)
 
   ctx.fillStyle = palette.carStroke
   ctx.beginPath()
-  ctx.moveTo(carL / 2 - 2, 0)
+  ctx.moveTo(carL * 0.42, 0)
   ctx.lineTo(carL / 2 - carL * 0.32, -carW * 0.22)
   ctx.lineTo(carL / 2 - carL * 0.32, carW * 0.22)
   ctx.closePath()
@@ -262,7 +334,7 @@ function drawRobotBody(
   const label = robot.name
   const tw = ctx.measureText(label).width
   const bx = sx - tw / 2 - 4
-  const by = sy - carW / 2 - 20
+  const by = sy - (Math.abs(Math.sin(robot.yaw)) * carL + Math.abs(Math.cos(robot.yaw)) * carW) / 2 - 20
   ctx.fillStyle = palette.bg
   ctx.globalAlpha = 0.82
   ctx.fillRect(bx, by, tw + 8, 15)
@@ -337,6 +409,48 @@ function drawFrame(): void {
   ctx.fillText('原点', ox + 6, oy + 12)
 
   /* ---- 先画非激活车辆，再画当前选中车辆确保置顶 ---- */
+  const base = activeRobot.value
+  if (protectedMode.value && base?.x != null && base.y != null && base.yaw != null && laser.value) {
+    const c = Math.cos(base.yaw), s = Math.sin(base.yaw)
+    ctx.save()
+    ctx.fillStyle = '#ed5c47'
+    for (const [dx, dy] of laser.value.points) {
+      const [x, y] = worldToScreen(base.x + c * dx - s * dy, base.y + s * dx + c * dy, view, width, height)
+      ctx.fillRect(x - 2, y - 2, 4, 4)
+    }
+    ctx.fillStyle = '#d99123'
+    for (const [dx, dy] of laser.value.blind) {
+      const [x,y] = worldToScreen(base.x+c*dx-s*dy, base.y+s*dx+c*dy, view, width, height)
+      ctx.fillRect(x-3, y-3, 6, 6)
+    }
+    const [bx, by] = worldToScreen(base.x, base.y, view, width, height)
+    ctx.strokeStyle = laserError.value ? '#ed5c47' : '#279e89'
+    ctx.setLineDash([3, 4])
+    ctx.beginPath()
+    if (stopMargin.value != null && stopMargin.value > 0) {
+      const r = stopMargin.value * view.scale
+      const w = CAR_LENGTH_M * view.scale + 2 * r
+      const h = CAR_WIDTH_M * view.scale + 2 * r
+      ctx.save()
+      ctx.translate(bx, by)
+      ctx.rotate(-base.yaw)
+      ctx.roundRect(-w / 2, -h / 2, w, h, r)
+      ctx.restore()
+    } else {
+      ctx.arc(bx, by, view.scale * 0.34, 0, 2 * Math.PI)
+    }
+    ctx.stroke()
+    if (nav.value?.active && nav.value.path?.length) {
+      ctx.strokeStyle = '#0cb89b'
+      ctx.lineWidth = 3
+      ctx.setLineDash([])
+      ctx.beginPath()
+      ctx.moveTo(bx, by)
+      for (const p of nav.value.path) ctx.lineTo(...worldToScreen(p.x, p.y, view, width, height))
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
   const ordered = [
     ...props.robots.filter((r) => !r.isActive),
     ...props.robots.filter((r) => r.isActive)
@@ -345,7 +459,9 @@ function drawFrame(): void {
     drawRobotTrail(ctx, r, width, height)
   }
   for (const r of ordered) {
-    drawRobotBody(ctx, r, width, height)
+    if (editing.value && r.isActive && validPose.value) {
+      drawRobotBody(ctx, { ...r, x: pose.x, y: pose.y, yaw: pose.yawDeg * Math.PI / 180, name: r.name + ' · 预览' }, width, height)
+    } else drawRobotBody(ctx, r, width, height)
   }
   const points = nav.value?.active ? nav.value.points : draft.value
   const current = nav.value?.active ? nav.value.index : 0
@@ -357,7 +473,8 @@ function drawFrame(): void {
   ctx.lineWidth = 2
   ctx.setLineDash([6, 5])
   ctx.beginPath()
-  ctx.moveTo(...worldToScreen(robot.x, robot.y, view, width, height))
+  if (nav.value?.active && nav.value.avoidance) ctx.moveTo(...screen[current])
+  else ctx.moveTo(...worldToScreen(robot.x, robot.y, view, width, height))
   for (let i = current; i < screen.length; i++) ctx.lineTo(...screen[i])
   ctx.stroke()
   ctx.setLineDash([])
@@ -378,6 +495,21 @@ function drawFrame(): void {
     ctx.fillStyle = '#142331'
     ctx.fillText(String(i + 1), x, y)
   })
+  const reference = nav.value?.active ? nav.value.planned : origin.value
+  if (reference) {
+    const [x, y] = worldToScreen(reference.x, reference.y, view, width, height)
+    ctx.globalAlpha = 1
+    ctx.strokeStyle = '#58cafa'
+    ctx.beginPath()
+    ctx.moveTo(...worldToScreen(robot.x, robot.y, view, width, height))
+    ctx.lineTo(x, y)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(x, y, 7, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.fillStyle = '#1489c0'
+    ctx.fillText(nav.value?.active ? '计划' : '起点', x, y - 18)
+  }
   ctx.restore()
 }
 
@@ -388,9 +520,17 @@ function tick(): void {
 
 function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0 || !event.isPrimary) return
+  if (editing.value && canvasRef.value && !saving.value) {
+    const rect = canvasRef.value.getBoundingClientRect()
+    const [x, y] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top, view, rect.width, rect.height)
+    pose.x = +x.toFixed(4)
+    pose.y = +y.toFixed(4)
+    return
+  }
   if (picking.value && ready.value && canvasRef.value) {
     const rect = canvasRef.value.getBoundingClientRect()
     const [x, y] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top, view, rect.width, rect.height)
+    if (origin.value) return
     if (draft.value.length < 64) draft.value.push({ x, y })
     return
   }
@@ -485,26 +625,67 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div class="navigation">
+    <form v-if="editing" class="navigation calibration" @submit.prevent="savePose">
+      <strong>校准位姿</strong>
+      <label class="speed">X <input v-model.number="pose.x" type="number" step="any" required /> m</label>
+      <label class="speed">Y <input v-model.number="pose.y" type="number" step="any" required /> m</label>
+      <label class="speed">朝向 <input v-model.number="pose.yawDeg" type="number" step="any" min="-360" max="360" required /> °</label>
+      <input v-model.number="pose.yawDeg" aria-label="旋转车头" type="range" min="-180" max="180" step="1" />
+      <button type="button" class="tool-btn" @click="Object.assign(pose, { x: 0, y: 0, yawDeg: 0 })">归零</button>
+      <button type="submit" class="tool-btn go" :disabled="!editable || saving || !validPose">保存位姿</button>
+      <button type="button" class="tool-btn" :disabled="saving" @click="editing = false">取消</button>
+      <span v-if="!editable || editError" class="warning">{{ !editable ? '等待车辆停稳及定位恢复' : editError }}</span>
+      <span v-else>点击地图定位 · 0° 向右，90° 向上 · 同步调整轨迹与导航坐标</span>
+    </form>
+    <div v-else class="navigation">
+      <button class="tool-btn" @click="resultsOpen = true">实验对比</button>
+      <span v-if="onboard" class="laser-key">Jetson 车端导航 · {{ onboard.startMargin === 0.05 ? '固定路线 · 起步及急停 5 cm' : onboard.edgeStopOnly ? '固定路线 · 仅外缘 5 cm 急停' : onboard.fixedRoute ? '固定路线 · 每段规划一次' : onboard.rectangularPlan ? '矩形车身规划' : '未确认新版规划' }}{{ onboard.heartbeatGrace === 2 ? ' · 心跳超时停车等待 2 秒' : '' }}</span>
+      <span v-if="nav?.active">{{ protectedMode ? '自动绕行' : '原始直线' }}</span>
+      <label v-else class="toggle">导航模式
+        <select v-model="avoidance" aria-label="导航模式" class="tool-btn">
+          <option :value="true">自动绕行</option>
+          <option :value="false" :disabled="!!onboard && !onboard.directMode">原始直线{{ onboard && !onboard.directMode ? '（需更新 Jetson）' : '' }}</option>
+        </select>
+      </label>
+      <label v-if="!nav?.active" class="speed">限速
+        <input v-model.number="speed" aria-label="导航速度" type="number" min="0.05" max="0.25" step="0.01" /> m/s
+      </label>
       <template v-if="nav?.active">
         <button class="tool-btn stop" @click="emit('cancel-navigation')">取消导航</button>
-        <span>{{ nav.message }} · 本段剩余 {{ nav.remaining?.toFixed(2) }} m</span>
+        <span>{{ nav.message }} · 剩余 {{ nav.remaining?.toFixed(2) }} m · {{ nav.speed }} m/s</span>
+        <span v-if="nav.planned">用时 {{ nav.elapsed.toFixed(1) }} s · 偏差 {{ (nav.deviation * 100).toFixed(1) }} cm</span>
+        <template v-if="nav.mine && nav.source === 'mock' && !nav.injected">
+          <span>模拟异常</span>
+          <button class="tool-btn" @click="emit('demo-fault','stale')">断流</button>
+          <button class="tool-btn" @click="emit('demo-fault','jump')">跳变</button>
+          <button class="tool-btn" @click="emit('demo-fault','blocked')">受阻</button>
+        </template>
+        <span v-if="nav.injected" class="warning">模拟异常已注入</span>
       </template>
       <template v-else-if="picking">
         <button class="tool-btn" @click="resetPick">取消选点</button>
         <template v-if="draft.length">
           <span>{{ draft.length }} 个点{{ draft.length === 64 ? '（已满）' : '' }} · 绿色为终点</span>
-          <button class="tool-btn" @click="draft.pop()">撤销上一点</button>
-          <button class="tool-btn go" :disabled="!ready" @click="emit('navigate', draft)">开始导航</button>
+          <button v-if="!origin" class="tool-btn" @click="draft.pop()">撤销上一点</button>
+          <span v-if="startDistance > 0.05" class="warning">请回到蓝色起点附近，当前相距 {{ startDistance.toFixed(2) }} m</span>
+          <span v-if="!(speed >= 0.05 && speed <= 0.25)" class="warning">速度范围 0.05–0.25 m/s</span>
+          <button class="tool-btn go" :disabled="!ready || ((avoidance || !!onboard) && !!laserError) || (!avoidance && !!onboard && !onboard.directMode) || startDistance > 0.05 || !(speed >= 0.05 && speed <= 0.25)" @click="emit('navigate', draft, speed, origin, avoidance)">开始导航</button>
         </template>
         <span v-else>依次点击地图添加途经点和终点</span>
       </template>
       <template v-else>
+        <button class="tool-btn" :disabled="!editable" title="单车模式下锁定遥控，定位有效且停稳 0.5 秒后可调整" @click="editPose">校准位姿</button>
         <button class="tool-btn go" :disabled="!ready" @click="picking = true">地图选点</button>
-        <span v-if="nav">{{ nav.message }}</span>
+        <button v-if="ready && status?.upstreamSource === 'mock'" class="tool-btn" @click="demoRoute">示例闭环</button>
+        <button v-if="ready && nav?.origin" class="tool-btn" @click="replay(nav)">复用路线</button>
+        <span v-if="nav" :class="{ warning: nav.outcome === 'fault' }">{{ nav.message }}{{ nav.outcome === 'fault' ? ' · 已中止并请求停车' : '' }}</span>
         <span v-else-if="!ready">需单车在线、定位有效且遥控锁定</span>
       </template>
-      <span v-if="ready || nav?.active" class="warning">全向平移 · 无避障</span>
+      <span v-if="!protectedMode" class="warning">{{ onboard ? '不绕行' : '直达模式 · 无避障' }}</span>
+      <span v-if="onboard && status?.online" class="laser-key">{{ stopMargin ? '车身外缘 ' + Math.round(stopMargin * 100) + ' cm 急停' : '未确认新版停车区（旧版车心 34 cm）' }}</span>
+      <span v-if="(protectedMode || onboard) && laserError" class="warning">{{ laserError }}</span>
+      <span v-else-if="protectedMode" class="laser-key" :title="laser?.frame">{{ status?.upstreamSource === 'mock' ? '模拟雷达' : '/scan' }} · <b>红点</b> 障碍 · 绿线 路径<span v-if="nav?.active"> · 重规划 {{ nav.replans }} 次</span></span>
+      <span v-if="protectedMode && laser?.closest != null">最近 {{ laser.closest.toFixed(2) }} m<span v-if="laser.blind.length" class="warning"> · 橙点为盲区</span></span>
       <div class="quality" v-if="status?.online && status.upstreamSource !== 'mock' && upload"
            :title="upload.warning || '请同步车端与平台时钟。均值取最近 100 个有效样本，丢帧率按序号累计。'">
         上传时延 {{ ms(upload.latencyMs) }} · 均值 {{ ms(upload.meanMs) }} ·
@@ -513,11 +694,12 @@ onBeforeUnmount(() => {
       </div>
       <span v-else class="quality">{{ status?.upstreamSource === 'mock' ? '模拟车' : '离线' }} · 上传时延 — · 丢帧率 —</span>
     </div>
+    <TrialResults v-model="resultsOpen" :run="nav" :robot="activeRobot?.id" :ready="!!ready" @replay="replay" @stop="emit('cancel-navigation')" />
     <div ref="wrapRef" class="stage">
       <canvas
         ref="canvasRef"
         class="canvas"
-        :class="{ picking }"
+        :class="{ picking: picking || editing }"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
@@ -637,11 +819,16 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
   border-bottom: var(--border-w) solid var(--border-subtle);
 }
+.speed input { width: 62px; color: var(--text-primary); background: var(--surface-inset); border: 1px solid var(--border-strong); border-radius: 4px; padding: 3px; }
 .quality { margin-left: auto; font-variant-numeric: tabular-nums; }
 .warning { color: var(--warning, #ce8716); }
 .tool-btn.go:not(:disabled) { background: #087974; color: white; }
 .tool-btn.stop { background: #bd343c; color: white; }
 .tool-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.calibration .speed input { width: 84px; }
+.calibration input[type="range"] { width: 108px; accent-color: var(--accent); }
+.laser-key { color: var(--text-primary); }
+.laser-key b { color: #ed5c47; }
 .canvas.picking { cursor: crosshair; }
 .stage {
   position: relative;

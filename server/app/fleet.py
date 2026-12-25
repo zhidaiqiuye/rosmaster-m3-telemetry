@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -12,9 +13,12 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine, Optional
 from uuid import uuid4
 
+from websockets.exceptions import ConnectionClosed
+
 from .adapters import BaseAdapter, MockCarAdapter, RosbridgeUpstreamAdapter, UdpBridgeAdapter
 from .models import FleetSettings, RobotConfig, RobotCreateRequest, SyncMissionRequest
 from .navigation import PointGoal
+from .onboard import LEASE, HEARTBEAT_GRACE
 from .state import ControlGuard, TelemetryStore, VelocitySmoother
 
 log = logging.getLogger("m3-server.fleet")
@@ -226,7 +230,9 @@ class RobotSession:
         if config.upstreamSource == "udp_bridge":
             return SharedUdpAdapter(config.id, self.udp_hub, self.store, config)
         if config.upstreamSource == "rosbridge":
-            return RosbridgeUpstreamAdapter(self.store, config.to_connection_config())
+            adapter = RosbridgeUpstreamAdapter(self.store, config.to_connection_config())
+            adapter.robot_id = config.id
+            return adapter
         return MockCarAdapter(self.store, config.to_connection_config())
 
     async def start(self) -> None:
@@ -258,6 +264,7 @@ class RobotSession:
             or new_config.upstreamSource != self.config.upstreamSource
             or new_config.carHost != self.config.carHost
             or new_config.rosbridgePort != self.config.rosbridgePort
+            or new_config.odomSource != self.config.odomSource
             or new_config.udpPort != self.config.udpPort
             or new_config.carCmdPort != self.config.carCmdPort
         )
@@ -278,36 +285,144 @@ class RobotSession:
     def navigating(self):
         return self.goal is not None and self.goal.status["active"]
 
-    def navigation_error(self, now):
-        if not self.adapter or not self.adapter.connected or not self.config.enabled:
+    def can_calibrate(self):
+        now = time.monotonic()
+        return bool(self.adapter and self.adapter.connected and self.config.enabled
+                    and not self.navigating and self.guard.holder_id is None
+                    and not any(self.smoother.current) and self.store.odom_at is not None
+                    and now - self.store.odom_at < 0.35 and self.store.stationary_since is not None
+                    and self.store.odom_at - self.store.stationary_since >= 0.5)
+
+    def drive_error(self):
+        if isinstance(self.adapter, RosbridgeUpstreamAdapter):
+            if (self.adapter.remote.get('nav') or {}).get('active'):
+                return '车端导航任务尚未结束'
+            return self.adapter.drive_error(time.monotonic())
+
+    def navigation_error(self, now, *, running=False):
+        local = running and isinstance(self.adapter, RosbridgeUpstreamAdapter)
+        if not self.adapter or not self.config.enabled or (not local and not self.adapter.connected):
             return "小车未连接"
         if self.adapter.cmd_vel_conflict:
             return "速度话题存在其他发布者"
-        if self.store.odom_at is None or now - self.store.odom_at > 0.35:
+        # In flight the vehicle checks its own sensors, independent of the map refresh.
+        if not local and (self.store.odom_at is None or now - self.store.odom_at >= 0.35):
             return "里程计数据超时"
         return None
 
-    def navigate(self, client, points):
+    def navigate(self, client, points, speed=0.25, origin=None, avoidance=True):
         now = time.monotonic()
         error = self.navigation_error(now)
         if error:
             return False, error
         if self.guard.holder_id is not None:
             return False, "车辆被占用，请先锁定遥控"
-        goal = PointGoal(client, points, self.config, now)
-        goal.step(self.store.odom, now)
+        if avoidance and not isinstance(self.adapter, (RosbridgeUpstreamAdapter, MockCarAdapter)):
+            return False, "雷达避障需要 rosbridge 接入"
+        laser = self.adapter.laser if avoidance else None
+        goal = PointGoal(client, points, self.config, now, speed, origin, laser)
+        if isinstance(self.adapter, RosbridgeUpstreamAdapter):
+            if not avoidance and self.adapter.remote.get('directMode') is not True:
+                return False, '请先更新 Jetson 导航程序以使用原始直线模式'
+            error = self.adapter.onboard_error(now)
+            if error or (self.adapter.remote.get('nav') or {}).get('active'):
+                return False, error or '车端有活动任务'
+            error = goal.prepare((self.store.odom['x'], self.store.odom['y']))
+            if error:
+                return False, error
+            goal.status['message'] = '等待车端确认'
+            goal.sent_at = None
+            goal.grace = HEARTBEAT_GRACE if self.adapter.remote.get('heartbeatGrace') == HEARTBEAT_GRACE else 0.
+            goal.forwarded = goal.pulse
+            goal.echoed = None
+            goal.last_echo_at = None
+            goal.epoch = self.adapter.remote['epoch']
+            self.smoother.reset_zero()
+            self._zero_tail_remaining = 0
+        else:
+            self._step_goal(goal, now)
         if not goal.status["active"]:
             return False, goal.status["message"]
+        goal.status.update(robotId=self.config.id, source=self.config.upstreamSource)
         self.guard.acquire("nav:" + client)
         self.goal = goal
         self.store.version += 1
-        return True, "已开始导航"
+        return True, goal.status['message']
+
+    def _step_goal(self, goal, now):
+        goal.brake = False
+        if goal.laser:
+            error = goal.laser.problem(now)
+            if error or goal.laser is not self.adapter.laser:
+                return goal.finish(error or "雷达连接已改变")
+        velocity = goal.step(self.store.odom, now, self.store.odom_at)
+        if goal.odom_hold or goal.brake:
+            # Bypass deceleration ramp and request zero on every tick while held.
+            self.smoother.reset_zero()
+            self._zero_tail_remaining = 3
+        return velocity
+
+    async def _remote_tick(self, goal, now):
+        adapter = self.adapter
+        if now-goal.pulse >= .5:
+            return goal.finish('浏览器心跳超时')
+        remote = adapter.remote
+        nav = remote.get('nav') or {}
+        run = goal.status['runId']
+        if nav.get('runId') == run and isinstance(nav.get('active'), bool):
+            if nav['active'] and nav.get('avoidance') is not goal.status['avoidance']:
+                return goal.finish('车端导航模式不一致')
+            goal.status.update(nav)
+            self.store.version += 1
+            if not nav['active']:
+                if nav.get('message') == '车端通信心跳超时':
+                    log.warning('[%s] onboard timeout: browser age %.0f ms, last send age %.0f ms, '
+                                'vehicle stamp gap %.0f ms', self.config.id, (now-goal.pulse)*1000,
+                                (now-goal.last_echo_at)*1000 if goal.last_echo_at is not None else -1,
+                                (remote['issued']-goal.echoed)*1000 if goal.echoed is not None else -1)
+                return
+        if remote and remote['epoch'] != goal.epoch:
+            return goal.finish('车端连接中断或任务已失效')
+        if goal.last_echo_at is not None and now-goal.last_echo_at >= LEASE + goal.grace:
+            return goal.finish('车端通信心跳超时')
+        if not adapter.connected or not remote or now-adapter.remote_at >= LEASE:
+            if goal.last_echo_at is not None and goal.grace and now-adapter.remote_at < LEASE + goal.grace:
+                goal.status['message'] = '车端状态断更，等待通信恢复（最多 2 秒）'
+                self.store.version += 1
+                return
+            return goal.finish('车端连接中断或任务已失效')
+        if goal.sent_at is None:
+            goal.sent_at = now
+            cfg = self.config
+            await adapter.onboard_send('start', runId=run, points=goal.status['points'],
+                                       speed=goal.speed, origin=goal.origin, offsetX=cfg.offsetX,
+                                       offsetY=cfg.offsetY, offsetYawDeg=cfg.offsetYawDeg,
+                                       speedScale=cfg.speedScale, avoidance=goal.status['avoidance'])
+        elif nav.get('runId') != run:
+            if now-goal.sent_at >= .5:
+                goal.finish(remote.get('error') or '车端未确认任务')
+        elif (goal.pulse > goal.forwarded and now-goal.pulse < .1
+              and (goal.echoed is None or remote['issued'] > goal.echoed)):
+            # Spend one fresh browser pulse per new vehicle timestamp. Repeating
+            # a stamp cannot extend the Jetson deadline and wastes the next pulse.
+            goal.forwarded = goal.pulse
+            goal.echoed = remote['issued']
+            try:
+                await adapter.onboard_send('pulse', runId=run)
+            except (ConnectionClosed, OSError, asyncio.TimeoutError):
+                if not goal.grace or goal.last_echo_at is None:
+                    raise
+                goal.status['message'] = '车端心跳发送失败，等待通信恢复'
+            else:
+                goal.last_echo_at = now
 
     async def immediate_stop(self) -> None:
         self.store.version += 1
         if self.navigating:
-            self.goal.finish("导航已取消")
+            self.goal.finish("导航已取消", "cancelled")
             self.guard.release("nav:" + self.goal.owner)
+        if isinstance(self.adapter, MockCarAdapter):
+            self.adapter.demo_fault = None
         self.smoother.reset_zero()
         self._zero_tail_remaining = 0
         if self.adapter is not None:
@@ -324,6 +439,9 @@ class RobotSession:
 
             if self.guard.check_deadman():
                 log.warning("[%s] Deadman switch triggered", self.config.id)
+                if self.navigating:
+                    self.guard.release("nav:" + self.goal.owner)
+                    self.goal.finish("控制心跳超时")
                 await self.immediate_stop()
                 await self._on_deadman(
                     self.config.id,
@@ -337,20 +455,39 @@ class RobotSession:
             if self.navigating:
                 goal = self.goal
                 holder = "nav:" + goal.owner
-                error = self.navigation_error(now)
+                error = self.navigation_error(now, running=True)
                 if error or self.guard.holder_id != holder:
                     goal.finish(error or "控制权已释放")
+                elif isinstance(self.adapter, RosbridgeUpstreamAdapter):
+                    try:
+                        await self._remote_tick(goal, now)
+                    except Exception:
+                        log.exception('车端任务通信失败')
+                        goal.finish('车端任务通信失败')
+                    if self.navigating:
+                        continue
                 else:
-                    velocity = goal.step(self.store.odom, now)
+                    velocity = self._step_goal(goal, now)
                     self.guard.accept_cmd(holder, *velocity)
                 if not self.navigating:
                     self.guard.release(holder)
                     await self.immediate_stop()
                     continue
 
+            if self.guard.holder_id and self.drive_error():
+                self.guard.force_halt()
+                await self.immediate_stop()
+                continue
             target = self.guard.active_target()
             prev = self.smoother.current
             smoothed = self.smoother.step(target, dt)
+            if self.navigating:
+                # Independent axis ramps can overshoot the requested vector speed in turns.
+                magnitude = math.hypot(*smoothed[:2])
+                if magnitude > self.goal.speed:
+                    factor = self.goal.speed / magnitude
+                    smoothed = (smoothed[0] * factor, smoothed[1] * factor, 0.0)
+                    self.smoother.current = smoothed
 
             is_moving = smoothed != (0.0, 0.0, 0.0)
             was_moving = prev != (0.0, 0.0, 0.0)
@@ -382,6 +519,18 @@ class RobotSession:
         return {
             **self.store.status_dict(),
             **adapter_info,
+            'onboard': dict(error=self.adapter.onboard_error(time.monotonic()),
+                            heartbeatGrace=self.adapter.remote.get('heartbeatGrace'),
+                            stopMargin=self.adapter.remote.get('stopMargin'),
+                            startMargin=self.adapter.remote.get('startMargin'),
+                            edgeStopOnly=self.adapter.remote.get('edgeStopOnly') is True,
+                            fixedRoute=self.adapter.remote.get('fixedRoute') is True,
+                            rectangularPlan=self.adapter.remote.get('rectangularPlan') is True,
+                            directMode=self.adapter.remote.get('directMode') is True)
+                       if isinstance(self.adapter, RosbridgeUpstreamAdapter) else None,
+            "canCalibrate": self.can_calibrate(),
+            "laser": self.adapter.laser.snapshot(time.monotonic()) if isinstance(
+                self.adapter, (RosbridgeUpstreamAdapter, MockCarAdapter)) else None,
             "navigation": {**self.goal.status, "mine": client_id == self.goal.owner} if self.goal else None,
             "upload": self.store.upload.snapshot(),
             "enabled": self.config.enabled,
@@ -565,6 +714,9 @@ class FleetManager:
         if not targets:
             return False, "未选中任何已启用的小车"
         for s in targets:
+            error = s.drive_error()
+            if error:
+                return False, error
             holder = s.guard.holder_id
             if holder is not None and holder != client_id:
                 return False, f"{s.config.name} 的控制权正被占用，编组解锁已取消"
@@ -617,6 +769,9 @@ class FleetManager:
 
         # 校验是否有其他窗口正在占用
         for s in targets:
+            error = s.drive_error()
+            if error:
+                return False, error
             if s.guard.holder_id is not None and s.guard.holder_id != "__mission__":
                 return False, f"{s.config.name} 正被手动遥控占用，请先锁定后再启动同步发车"
 

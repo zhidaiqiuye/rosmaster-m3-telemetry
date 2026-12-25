@@ -309,6 +309,41 @@ def test_shared_udp_rejects_unknown_car_and_stale_pose():
     assert store.upload.snapshot()["lost"] == 0
 
 
+def test_ros_fixed_odometry_ignores_interleaved_and_fallback_frames():
+    from app.adapters import RosbridgeUpstreamAdapter
+    from app.models import RobotConfig
+
+    clock = [10.0]
+    for source in ("odom_raw", "odom"):
+        store = TelemetryStore(clock=lambda: clock[0])
+        cfg = RobotConfig(id="test", name="test", upstreamSource="rosbridge", odomSource=source)
+        ros = RosbridgeUpstreamAdapter(store, cfg.to_connection_config())
+        for i in range(21):
+            clock[0] += .1
+            if i % 5 == 0:
+                ros._handle_publish("/odom", dict(pose=dict(pose=dict(position=dict(x=0, y=0)))))
+            ros._handle_publish("/odom_raw", dict(pose=dict(pose=dict(position=dict(x=7, y=0)))))
+            if source == "odom_raw":
+                assert store.odom_at == clock[0]
+        assert store.odom["source"] == source
+        last = store.odom_at
+        clock[0] += 2
+        other = "/odom" if source == "odom_raw" else "/odom_raw"
+        ros._handle_publish(other, dict(pose=dict(pose=dict(position=dict(x=99, y=0)))))
+        assert store.odom_at == last and store.odom["x"] != 99
+
+
+def test_ros_auto_locks_first_valid_frame():
+    from app.adapters import RosbridgeUpstreamAdapter
+
+    store = TelemetryStore()
+    ros = RosbridgeUpstreamAdapter(store, ConnectionConfig(upstreamSource="rosbridge"))
+    ros._handle_publish("/odom", dict(pose=dict(pose=dict(position=dict(x=math.nan, y=0)))))
+    ros._handle_publish("/odom_raw", dict(pose=dict(pose=dict(position=dict(x=7, y=0)))))
+    ros._handle_publish("/odom", dict(pose=dict(pose=dict(position=dict(x=0, y=0)))))
+    assert store.odom["source"] == "odom_raw" and store.odom["x"] == 7
+
+
 def test_ros_stamp_without_sequence():
     from app.adapters import RosbridgeUpstreamAdapter
 
@@ -405,3 +440,180 @@ def test_navigation_arrival_exclusion_and_disconnect():
         assert not session.navigating
         assert session.guard.holder_id is None
         assert session.adapter.target_vx == session.adapter.target_vy == 0
+
+
+
+def test_timed_plan_measurements_and_speed_limit():
+    from app.navigation import PointGoal
+    from app.models import RobotConfig
+
+    config = RobotConfig(id="a", name="a", offsetX=2, offsetY=1, offsetYawDeg=90)
+    points = [dict(x=2, y=1.2), dict(x=2.2, y=1.2)]
+    pose = dict(x=0, y=0, yaw=0, vx=0, vy=0, wz=0)
+    for speed in (0.10, 0.20):
+        g = PointGoal("a", points, config, 0, speed)
+        assert math.isclose(math.hypot(*g.step(pose, 0)[:2]), speed)
+        assert g.status["schedule"] == [0.2 / speed, 0.4 / speed]
+        g.step(pose, 0.4, 0.3)
+        g.step(pose, 0.45, 0.3)
+        assert g.status["samples"] == 2
+        assert math.isclose(g.status["deviation"], speed * 0.3)
+        g.pulse = 0.2 / speed + 0.1
+        g.step(dict(pose, x=0.18), g.pulse)
+        assert g.status["arrivals"][0]["delay"] == 0.1
+        assert g.status["arrivals"][0]["error"] == 0.02
+        assert math.isclose(g.status["planned"]["x"], 2 + speed * 0.1)
+    replay = PointGoal("a", points, config, 0, 0.2, dict(x=3, y=1))
+    assert replay.step(pose, 0) == (0, 0, 0)
+    assert not replay.status["active"]
+
+
+def test_mock_faults_stop_and_unlock():
+    import time
+    for fault, reason in [("jump", "跳变"), ("blocked", "未接近"), ("stale", "超时")]:
+        app = create_app(ConnectionConfig(upstreamSource="mock"))
+        with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+            session = app.state.runtime.fleet.get("m3-01")
+            ws.send_json(dict(type="navigate", robotId="m3-01", x=2, y=0, speed=0.12))
+            time.sleep(0.18)
+            ws.send_json(dict(type="demo_fault", robotId="m3-01", fault=fault))
+            deadline = time.monotonic() + 5
+            while session.navigating and time.monotonic() < deadline:
+                ws.send_json(dict(type="nav_pulse", robotId="m3-01"))
+                time.sleep(0.075)
+            assert session.goal.status["outcome"] == "fault"
+            assert reason in session.goal.status["message"]
+            assert session.goal.status["speed"] == 0.12
+            assert session.guard.holder_id is None
+            assert session.adapter.target_vx == session.adapter.target_vy == 0
+            assert session.adapter.demo_fault is None
+
+
+def test_rosbridge_short_gap_brakes_and_recovers_only_on_fresh_frames():
+    from app.navigation import PointGoal
+    from app.models import RobotConfig
+    pose = dict(source="odom_raw", x=0, y=0, yaw=0, vx=0, vy=0, wz=0)
+    zero = (0, 0, 0)
+    for case in ("recover", "stale", "heartbeat", "jump", "source"):
+        goal = PointGoal("a", [dict(x=1, y=0)], RobotConfig(id="a", name="a"), 0)
+        step = goal.rosbridge_step
+        assert step(pose, 0, 0, 500)[0] > 0
+        step(pose, 0.2, 0.2, 500)
+        assert step(pose, 0.35, 0.2, 500) == zero and goal.odom_hold
+        assert step(pose, 0.413, 0.413, 500.096) == zero
+        assert step(pose, 0.43, 0.43, 500.4) == zero
+        if case != "heartbeat":
+            goal.pulse = 0.45
+        if case == "recover":
+            assert step(pose, 0.47, 0.43, 500.4) == zero
+            assert step(pose, 0.53, 0.53, 500.5)[0] > 0
+            assert not goal.odom_hold and goal.status["active"]
+            continue
+        if case == "stale":
+            assert step(pose, 0.55, 0.55, 500.4) == zero
+            assert step(pose, 0.8, 0.8, 500.8) == zero
+        elif case == "heartbeat":
+            assert step(pose, 0.51, 0.51, 500.5) == zero
+        elif case == "source":
+            assert step(dict(pose, source="odom"), 0.51, 0.51, 500.5) == zero
+        else:
+            assert step(dict(pose, x=0.25), 0.51, 0.51, 500.5) == zero
+        assert goal.status["outcome"] == "fault"
+
+
+def test_calibrate_stopped_robot_only():
+    import time
+    from app.navigation import PointGoal
+    app = create_app(ConnectionConfig(upstreamSource="mock"))
+    with TestClient(app) as client:
+        session = app.state.runtime.fleet.get("m3-01")
+        path = "/api/fleet/robots/m3-01/pose"
+        target = dict(x=1, y=-2, yawDeg=90)
+        assert client.post(path, json=target).status_code == 409
+        time.sleep(0.8)
+        assert client.post(path, json=target).status_code == 200
+        pose = session.store.odom
+        goal = PointGoal("a", [dict(x=1, y=-1)], session.config, 0)
+        cmd = goal.step(pose, 0)
+        assert math.isclose(cmd[0], 0.25) and abs(cmd[1]) < 1e-6
+        assert session.guard.acquire("other")[0]
+        assert client.post(path, json=target).status_code == 409
+        session.guard.release("other")
+        session.store.update_odom(x=0, y=0, yaw=0, vx=0, vy=0, wz=1)
+        assert client.post(path, json=target).status_code == 409
+        assert client.post(path, json=dict(target, x=999999)).status_code == 422
+
+
+def test_jetson_mjpeg_shared_stream():
+    import asyncio
+    import io
+    import threading
+    from types import SimpleNamespace
+    from PIL import Image
+    from app.camera import CameraFeed, frames
+    from car_bridge.jetson_mjpeg import Frames, Stream, ThreadingHTTPServer, encode
+
+    msg = SimpleNamespace(encoding='bgr8', step=4, width=1, height=2, data=bytes([0, 0, 255, 0] * 2))
+    jpg = encode(msg, 640, 480, 60)
+    assert Image.open(io.BytesIO(jpg)).getpixel((0, 1))[0] > 240
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Stream)
+    server.frames = Frames()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    async def check():
+        store = TelemetryStore()
+        feed = CameraFeed(f'http://127.0.0.1:{server.server_port}/stream.mjpg', store)
+        await feed.toggle(True, 'a')
+        await feed.toggle(True, 'b')
+        try:
+            while not server.frames.viewers:
+                await asyncio.sleep(0.01)
+            server.frames.publish(jpg)
+            while feed.frame is None:
+                await asyncio.sleep(0.01)
+            assert feed.frame == jpg and store.camera['format'] == 'MJPEG'
+            assert store.rx_count == 0 and server.frames.viewers == 1
+            token = store.camera['src']
+            stream = feed.stream()
+            part = await stream.__anext__()
+            await feed.toggle(False, 'a')
+            server.frames.publish(bytes(bytearray(jpg)))
+            assert await stream.__anext__() == part
+            assert store.camera['src'] == token
+
+            async def fragmented():
+                for byte in part:
+                    yield bytes([byte])
+                yield part + part
+
+            parsed = frames(fragmented())
+            for _ in range(3):
+                assert await parsed.__anext__() == jpg
+            await feed.toggle(False, 'b')
+            assert feed.frame is None and store.camera['src'] is None
+            assert await anext(stream, None) is None
+        finally:
+            await feed.stop()
+
+    try:
+        asyncio.run(asyncio.wait_for(check(), 5))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_mjpeg_rejects_oversize_and_truncated_frames():
+    import asyncio
+    import pytest
+    from app.camera import CRLF, frames
+
+    async def chunk(size):
+        yield CRLF.join([b'--frame', b'Content-Type: image/jpeg', b'Content-Length: %d' % size, b'', b''])
+
+    async def check():
+        with pytest.raises(ValueError):
+            await anext(frames(chunk(4000001)))
+        with pytest.raises(EOFError):
+            await anext(frames(chunk(1000)))
+
+    asyncio.run(check())

@@ -13,6 +13,8 @@ from typing import Any, Optional
 
 import websockets
 
+from .laser import Laser
+from .camera import CameraFeed
 from .models import ConnectionConfig
 from .state import TelemetryStore, wrap_angle, yaw_from_quaternion
 
@@ -22,6 +24,8 @@ log = logging.getLogger("m3-server.adapters")
 class BaseAdapter(ABC):
     def __init__(self, store: TelemetryStore, config: ConnectionConfig) -> None:
         self.store = store
+        self.laser = Laser()
+        self._waiting_tf = False
         self.config = config
         self.connected: bool = False
         self.last_error: Optional[str] = None
@@ -67,6 +71,8 @@ class MockCarAdapter(BaseAdapter):
     def __init__(self, store: TelemetryStore, config: ConnectionConfig, rate_hz: float = 20.0) -> None:
         super().__init__(store, config)
         self.rate_hz = rate_hz
+        self.demo_fault = None
+        self.mock_obstacles = [(1.2, i * .035) for i in range(-6, 7)]
         self._task: Optional[asyncio.Task[None]] = None
         self._running = False
 
@@ -96,13 +102,17 @@ class MockCarAdapter(BaseAdapter):
         if abs(self.wz) < 1e-4 and self.target_wz == 0.0:
             self.wz = 0.0
 
+        if self.demo_fault == "blocked":
+            self.vx = self.vy = self.wz = 0.0
         self.yaw = wrap_angle(self.yaw + self.wz * dt)
         c, s = math.cos(self.yaw), math.sin(self.yaw)
         self.x += (self.vx * c - self.vy * s) * dt
         self.y += (self.vx * s + self.vy * c) * dt
 
+        if self.demo_fault == "stale":
+            return
         self.store.update_odom(
-            x=self.x,
+            x=self.x + (0.5 if self.demo_fault == "jump" else 0.0),
             y=self.y,
             yaw=self.yaw,
             vx=self.vx,
@@ -112,6 +122,9 @@ class MockCarAdapter(BaseAdapter):
             topic_name="/odom (mock)",
             sender="mock-m3",
         )
+        self.laser.frame = "mock"
+        self.laser.update([((x-self.x)*c+(y-self.y)*s, (y-self.y)*c-(x-self.x)*s)
+                           for x,y in self.mock_obstacles], time.monotonic())
         self.store.update_imu(
             ax=round(random.gauss(0.0, 0.02), 4),
             ay=round(random.gauss(0.0, 0.02), 4),
@@ -284,10 +297,12 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
         self._advertised_cmd = False
-        self._last_ekf_odom = 0.0
-        self._camera_topic = "/camera/rgb/image_raw/compressed"
-        self._camera_enabled = False
-        self._camera_subscribed = False
+        self._odom_topic = None if config.odomSource == "auto" else f"/{config.odomSource}"
+        self.feed = CameraFeed(f'http://{config.carHost}:8081/stream.mjpg', store)
+        self.robot_id = None
+        self.remote = {}
+        self.remote_at = 0.
+        self.sequence = 0
         self._probe_task: Optional[asyncio.Task[None]] = None
 
     @property
@@ -301,6 +316,7 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
     async def stop(self) -> None:
         self._running = False
         self.connected = False
+        await self.feed.stop()
         if self._probe_task is not None:
             self._probe_task.cancel()
             try:
@@ -322,24 +338,8 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 pass
             self._task = None
 
-    async def set_camera_enabled(self, enabled: bool) -> None:
-        self._camera_enabled = bool(enabled)
-        if not self.connected or self._ws is None:
-            return
-        if self._camera_enabled and not self._camera_subscribed:
-            await self._send_json(
-                {
-                    "op": "subscribe",
-                    "topic": self._camera_topic,
-                    "type": "sensor_msgs/msg/CompressedImage",
-                    "throttle_rate": 150,
-                    "queue_length": 1,
-                }
-            )
-            self._camera_subscribed = True
-        elif not self._camera_enabled and self._camera_subscribed:
-            await self._send_json({"op": "unsubscribe", "topic": self._camera_topic})
-            self._camera_subscribed = False
+    async def set_camera_enabled(self, enabled: bool, viewer="legacy") -> None:
+        await self.feed.toggle(enabled, viewer)
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
         if self._ws is None:
@@ -352,10 +352,14 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
     async def _subscribe_all(self) -> None:
         # 仅订阅核心轻量话题，避免未展示的相机视频流与高频 IMU 挤占 /cmd_vel 通道
         subs = [
+            ("/scan", "sensor_msgs/msg/LaserScan", 90, 1),
             ("/battery", "std_msgs/msg/Float32", 1000, 1),
-            ("/odom", "nav_msgs/msg/Odometry", 50, 1),
-            ("/odom_raw", "nav_msgs/msg/Odometry", 50, 1),
         ]
+        for topic in ([self._odom_topic] if self._odom_topic else ["/odom", "/odom_raw"]):
+            subs.append((topic, "nav_msgs/msg/Odometry", 50, 1))
+        if self.robot_id:
+            subs.append(('/m3_nav/status', 'std_msgs/msg/String', 0, 1))
+            await self._send_json(dict(op='advertise', topic='/m3_nav/command', type='std_msgs/msg/String'))
         for topic, msg_type, throttle_rate, queue_length in subs:
             await self._send_json(
                 {
@@ -366,9 +370,6 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                     "queue_length": queue_length,
                 }
             )
-        self._camera_subscribed = False
-        if self._camera_enabled:
-            await self.set_camera_enabled(True)
         await self._send_json(
             {
                 "op": "call_service",
@@ -386,6 +387,13 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             }
         )
 
+    async def _request_static_tf(self):
+        # A subscription created before robot_state_publisher can miss latched
+        # static transforms. Wait for the first non-base scan before requesting.
+        self._waiting_tf = True
+        await self._send_json(dict(op="subscribe", topic="/tf_static",
+                                   type="tf2_msgs/msg/TFMessage", queue_length=1))
+
     async def _periodic_conflict_probe(self) -> None:
         """每 5 秒复检一次 /cmd_vel 发布者，及时发现新加入车辆引起的 ROS_DOMAIN_ID 串台。"""
         while self._running and self.connected:
@@ -393,6 +401,10 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             if not self._running or not self.connected:
                 break
             try:
+                if self._waiting_tf and self.laser.needs_tf:
+                    await self._send_json(dict(op="unsubscribe", topic="/tf_static"))
+                    await asyncio.sleep(.25)
+                    await self._request_static_tf()
                 await self._send_json(
                     {
                         "op": "call_service",
@@ -406,16 +418,32 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
 
     def _handle_publish(self, topic: str, msg: dict[str, Any], received=None) -> None:
         sender = self.config.carHost
-        if topic == "/battery":
+        if topic == '/m3_nav/status' and self.robot_id:
+            try:
+                data = json.loads(msg['data'])
+                if (data['robot'] != self.robot_id or not isinstance(data['epoch'], str)
+                        or not math.isfinite(data['issued']) or not isinstance(data.get('nav'), (dict, type(None)))):
+                    return
+                if (data['epoch'] == self.remote.get('epoch')
+                        and data['issued'] <= self.remote['issued']):
+                    return  # Duplicates cannot renew the status watchdog.
+                self.remote, self.remote_at = data, time.monotonic()
+                self.store.version += 1
+            except (KeyError, TypeError, ValueError):
+                return
+        elif topic == "/tf_static":
+            self.laser.static_tf(msg)
+        elif topic == "/scan":
+            self.laser.ingest(msg, time.monotonic())
+            self.store.version += 1
+        elif topic == "/battery":
             val = msg.get("data")
             if isinstance(val, (int, float)):
                 self.store.update_battery(float(val), sender=sender)
         elif topic in ("/odom", "/odom_raw"):
-            now = time.monotonic()
-            if topic == "/odom":
-                self._last_ekf_odom = now
-            elif now - self._last_ekf_odom < 1.0:
-                return  # /odom 活跃时优先使用 /odom
+            # Keep a single coordinate frame across stalls and reconnects.
+            if self._odom_topic and topic != self._odom_topic:
+                return
             header = msg.get("header") or {}
             stamp = header.get("stamp") or {}
             seconds = stamp.get("sec", stamp.get("secs", 0))
@@ -445,9 +473,12 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 vy=float(lin.get("y", 0.0)),
                 wz=float(ang.get("z", 0.0)),
                 source="odom" if topic == "/odom" else "odom_raw",
+                stamp=sent,
                 topic_name=topic,
                 sender=sender,
             )
+            if self.store.odom["source"] == topic[1:]:
+                self._odom_topic = topic
         elif topic == "/imu/data_raw":
             acc = msg.get("linear_acceleration") or {}
             gyr = msg.get("angular_velocity") or {}
@@ -460,15 +491,6 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 gz=float(gyr.get("z", 0.0)),
                 sender=sender,
             )
-        elif topic == self._camera_topic:
-            data = msg.get("data")
-            if isinstance(data, str) and data:
-                self.store.update_camera(
-                    data_b64=data,
-                    fmt=str(msg.get("format") or "jpeg"),
-                    topic_name=topic,
-                    sender=sender,
-                )
 
     async def _handle_service_response(self, pkt: dict[str, Any]) -> None:
         if not pkt.get("result"):
@@ -477,7 +499,8 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
         if req_id == "check_cmd_vel_pubs":
             values = pkt.get("values") or {}
             pubs = values.get("publishers") or []
-            others = [str(p) for p in pubs if "rosbridge" not in str(p).lower()]
+            others = ([str(p) for p in pubs if str(p).strip('/') != 'm3_onboard'] if self.robot_id
+                      else [str(p) for p in pubs if 'rosbridge' not in str(p).lower()])
             self.cmd_vel_other_publishers = others
             self.cmd_vel_conflict = len(others) > 0
             return
@@ -485,35 +508,19 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
             return
         values = pkt.get("values") or {}
         topics = values.get("topics") or []
-        types = values.get("types") or []
         topic_set = set(topics)
 
         self.store.set_topic_availability(
             "battery", "/battery" in topic_set, error=None if "/battery" in topic_set else "车端无此话题"
         )
-        has_odom = "/odom" in topic_set or "/odom_raw" in topic_set
+        has_odom = (self._odom_topic in topic_set if self._odom_topic
+                    else bool(topic_set & {"/odom", "/odom_raw"}))
         self.store.set_topic_availability(
             "odom", has_odom, error=None if has_odom else "车端无此话题"
         )
         self.store.set_topic_availability(
             "imu", "/imu/data_raw" in topic_set, error=None if "/imu/data_raw" in topic_set else "车端无此话题"
         )
-
-        cam_candidates = [
-            name for name, mtype in zip(topics, types) if mtype == "sensor_msgs/msg/CompressedImage"
-        ]
-        if cam_candidates:
-            picked = cam_candidates[0]
-            if picked != self._camera_topic:
-                if self._camera_subscribed:
-                    await self._send_json({"op": "unsubscribe", "topic": self._camera_topic})
-                    self._camera_subscribed = False
-                self._camera_topic = picked
-                if self._camera_enabled:
-                    await self.set_camera_enabled(True)
-            self.store.set_topic_availability("camera", True, name=picked, error=None)
-        else:
-            self.store.set_topic_availability("camera", False, error="车端未发现压缩图像话题")
 
     async def _run_loop(self) -> None:
         attempt = 0
@@ -532,8 +539,11 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                             raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         except OSError:
                             pass
+                    self.laser = Laser()
+                    self._waiting_tf = False
                     self._ws = ws
                     self._advertised_cmd = False
+                    self.remote = {}
                     self.connected = True
                     self.last_error = None
                     attempt = 0
@@ -551,6 +561,9 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                         op = pkt.get("op")
                         if op == "publish":
                             self._handle_publish(str(pkt.get("topic", "")), pkt.get("msg") or {}, received)
+                            if (pkt.get("topic") == "/scan" and not self._waiting_tf
+                                    and self.laser.needs_tf):
+                                await self._request_static_tf()
                         elif op == "service_response":
                             await self._handle_service_response(pkt)
             except asyncio.CancelledError:
@@ -559,7 +572,6 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 self.connected = False
                 self._ws = None
                 self._advertised_cmd = False
-                self._camera_subscribed = False
                 if self._probe_task is not None:
                     self._probe_task.cancel()
                     self._probe_task = None
@@ -568,10 +580,40 @@ class RosbridgeUpstreamAdapter(BaseAdapter):
                 delay = min(1.0 * (2 ** (attempt - 1)), 15.0)
                 await asyncio.sleep(delay)
 
+    def drive_error(self, now):
+        if not self.connected or not self.remote or now-self.remote_at >= .5:
+            return '车端导航节点离线'
+        if self.cmd_vel_conflict or self.remote.get('conflict', True):
+            return '请检查车端速度发布者和底盘订阅'
+
+    def onboard_error(self, now):
+        error = self.drive_error(now)
+        if error:
+            return error
+        if self.store.odom['source'] != 'odom_raw':
+            return '车端导航需要 /odom_raw，请停车后检查定位源'
+        return self.remote.get('error')
+
+    async def onboard_send(self, op, **payload):
+        self.sequence += 1
+        packet = dict(op=op, robot=self.robot_id, epoch=self.remote.get('epoch'),
+                      issued=self.remote.get('issued'), seq=self.sequence, **payload)
+        await self._send_json(dict(op='publish', topic='/m3_nav/command',
+                                   msg=dict(data=json.dumps(packet, allow_nan=False))))
+
     async def send_cmd_vel(self, vx: float, vy: float, wz: float) -> None:
         if self._ws is None or not self.connected:
             return
         t0 = time.monotonic()
+        if self.robot_id:
+            if not any((vx, vy, wz)):
+                try:
+                    await self.onboard_send('stop')
+                except Exception as exc:
+                    self.last_error = f'停车指令发送失败，等待车端看门狗: {exc}'
+            elif self.remote and t0-self.remote_at < .5 and not self.cmd_vel_conflict:
+                await self.onboard_send('manual', velocity=[vx, vy, wz])
+            return
         try:
             if not self._advertised_cmd:
                 await self._send_json(

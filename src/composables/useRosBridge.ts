@@ -301,7 +301,7 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     const heartbeat = setInterval(() => {
       const nav = activeRobot.value?.status.navigation
       if (isConnected.value && nav?.active && nav.mine) svc.navPulse(activeRobotId.value)
-    }, 125)
+    }, 50)
     cleanups.push(() => clearInterval(heartbeat))
     svc.connect()
   }
@@ -358,9 +358,12 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
   const batteryLow = computed(
     () => battery.value.voltage !== null && battery.value.voltage < BATTERY.lowWarn
   )
-  const camera = computed(
-    () => activeRobot.value?.camera ?? { src: null, format: '', fps: 0, receivedAt: null }
-  )
+  const camera = computed(() => {
+    const c = activeRobot.value?.camera
+    const src = c?.src && gatewayService && activeRobotId.value && isConnected.value
+      ? gatewayService.cameraUrl(activeRobotId.value, c.src) : null
+    return { src, format: c?.format ?? '', fps: c?.fps ?? 0, receivedAt: c?.receivedAt ?? null }
+  })
   const speedHistory = computed(() => activeRobot.value?.speedHistory ?? [])
   const topics = computed(() => activeRobot.value?.topics ?? {})
   const topicList = computed(() => Object.values(topics.value))
@@ -491,10 +494,15 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     gatewayService.publishCmdVel(targetRobotIds.value[0], vx, vy, wz)
   }
 
-  function navigate(points: import('@/services/gatewayService').Waypoint[]): void {
+  function demoFault(fault: import('@/services/gatewayService').DemoFault) {
+    if (isConnected.value) gatewayService?.demoFault(activeRobotId.value, fault)
+  }
+
+  function navigate(points: import('@/services/gatewayService').Waypoint[], speed: number,
+                    origin?: import('@/services/gatewayService').Waypoint, avoidance = true): void {
     if (!isConnected.value || !activeRobotId.value) return
     controlNotice.value = null
-    gatewayService?.navigate(activeRobotId.value, points)
+    gatewayService?.navigate(activeRobotId.value, points, speed, origin, avoidance)
   }
 
   function cancelNavigation(): void {
@@ -515,12 +523,20 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     await gatewayService.stopMission()
   }
 
-  async function setActiveCameraEnabled(enabled: boolean): Promise<void> {
-    if (!gatewayService || !isConnected.value || !activeRobotId.value) return
-    try {
-      await gatewayService.setRobotCamera(activeRobotId.value, enabled)
-    } catch {
-      /* 忽略切换错误 */
+  async function calibratePose(id: string, pose: { x: number; y: number; yawDeg: number }) {
+    if (!gatewayService || !isConnected.value || id !== activeRobotId.value) throw new Error('车辆连接已改变')
+    await gatewayService.calibratePose(id, pose)
+  }
+
+  function watchCamera(id: string) {
+    const service = gatewayService
+    if (!service) return
+    const toggle = (enabled: boolean) => service.setRobotCamera(id, enabled).catch(() => undefined)
+    void toggle(true)
+    const timer = window.setInterval(() => void toggle(true), 4000)
+    return () => {
+      window.clearInterval(timer)
+      void toggle(false)
     }
   }
 
@@ -637,10 +653,12 @@ export function useRosBridge(initialProfile?: ConnectionProfile) {
     acquireTeleop,
     releaseTeleop,
     navigate,
+    demoFault,
     cancelNavigation,
     startSyncMission,
     stopSyncMission,
-    setActiveCameraEnabled,
+    calibratePose,
+    watchCamera,
     addRobot,
     updateRobot,
     deleteRobot,

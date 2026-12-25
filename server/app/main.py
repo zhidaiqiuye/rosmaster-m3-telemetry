@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -14,11 +15,15 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from fastapi.responses import Response, StreamingResponse
+from .camera import CONTENT_TYPE
+from .adapters import RosbridgeUpstreamAdapter
 from .fleet import DEFAULT_FLEET_FILE, FleetManager
 from .models import (
     ClientControlMessage,
     ConnectionConfig,
     FleetSettings,
+    MapPose,
     RobotConfig,
     RobotCreateRequest,
     SyncMissionRequest,
@@ -229,8 +234,37 @@ def create_app(
         await runtime.broadcast_fleet_config()
         return {"ok": True, "robot": session.full_payload()}
 
+    @app.post("/api/fleet/robots/{robot_id}/pose")
+    async def calibrate_pose(robot_id: str, target: MapPose):
+        session = runtime.fleet.get(robot_id)
+        if session is None:
+            raise HTTPException(404, "未找到指定小车")
+        if runtime.fleet.mission["active"] or not session.can_calibrate():
+            raise HTTPException(409, "请先锁定遥控，确认里程计在线且小车停稳 0.5 秒")
+        pose = session.store.odom
+        angle = math.radians(target.yawDeg) - pose["yaw"]
+        c, s = math.cos(angle), math.sin(angle)
+        cfg = session.config.model_copy(update=dict(
+            offsetX=target.x - c * pose["x"] + s * pose["y"],
+            offsetY=target.y - s * pose["x"] - c * pose["y"],
+            offsetYawDeg=math.degrees(math.atan2(s, c))))
+        await runtime.fleet.update_robot(robot_id, cfg)
+        await runtime.broadcast_fleet_config()
+        return {"ok": True, "config": cfg.model_dump()}
+
     @app.put("/api/fleet/robots/{robot_id}")
     async def update_robot(robot_id: str, cfg: RobotConfig) -> dict[str, Any]:
+        previous = runtime.fleet.get(robot_id)
+        if previous and "odomSource" not in cfg.model_fields_set:
+            cfg.odomSource = previous.config.odomSource
+        if previous and cfg.odomSource != previous.config.odomSource and (
+            previous.navigating or previous.guard.holder_id is not None or runtime.fleet.mission["active"]
+        ):
+            raise HTTPException(409, "请结束任务并锁定遥控后切换里程计")
+        if previous and any(getattr(previous.config, k) != getattr(cfg, k)
+                            for k in ("offsetX", "offsetY", "offsetYawDeg")):
+            if not previous.can_calibrate() or runtime.fleet.mission["active"]:
+                raise HTTPException(409, "请在车辆在线、遥控锁定并停稳后调整地图偏移")
         session = await runtime.fleet.update_robot(robot_id, cfg)
         if session is None:
             raise HTTPException(status_code=404, detail="未找到指定小车")
@@ -307,13 +341,28 @@ def create_app(
         return {"ok": True, "mission": dict(runtime.fleet.mission)}
 
     @app.post("/api/fleet/robots/{robot_id}/camera")
-    async def toggle_robot_camera(robot_id: str, enabled: bool = False) -> dict[str, Any]:
+    async def toggle_robot_camera(robot_id: str, enabled: bool = False, viewer: str = "legacy") -> dict[str, Any]:
         session = runtime.fleet.get(robot_id)
         if session is None:
             raise HTTPException(status_code=404, detail="未找到指定小车")
-        if session.adapter is not None:
-            await session.adapter.set_camera_enabled(enabled)
+        if isinstance(session.adapter, RosbridgeUpstreamAdapter):
+            await session.adapter.set_camera_enabled(enabled, viewer)
         return {"ok": True, "enabled": enabled}
+
+    @app.get("/api/fleet/robots/{robot_id}/camera.mjpg")
+    async def camera_stream(robot_id: str):
+        session = runtime.fleet.get(robot_id)
+        if not session or not isinstance(session.adapter, RosbridgeUpstreamAdapter) or not session.adapter.feed.frame:
+            raise HTTPException(404, '暂无画面')
+        return StreamingResponse(session.adapter.feed.stream(), media_type=CONTENT_TYPE,
+                                 headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+    @app.get("/api/fleet/robots/{robot_id}/camera.jpg")
+    async def camera_frame(robot_id: str):
+        session = runtime.fleet.get(robot_id)
+        if not session or not isinstance(session.adapter, RosbridgeUpstreamAdapter) or not session.adapter.feed.frame:
+            raise HTTPException(404, "暂无画面")
+        return Response(session.adapter.feed.frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -403,6 +452,11 @@ def create_app(
                 if msg.type == "nav_pulse":
                     if session.navigating and session.goal.owner == client_id:
                         session.goal.pulse = time.monotonic()
+                elif msg.type == "demo_fault":
+                    if (session.config.upstreamSource == "mock" and session.navigating
+                            and session.goal.owner == client_id and msg.fault):
+                        session.adapter.demo_fault = msg.fault
+                        session.goal.status["injected"] = msg.fault
                 elif msg.type == "navigate":
                     if not msg.robotId:
                         continue
@@ -412,12 +466,14 @@ def create_app(
                         points = [dict(x=msg.x, y=msg.y)]
                     else:
                         continue
-                    ok, reason = session.navigate(client_id, points)
+                    ok, reason = session.navigate(client_id, points, msg.speed,
+                                                  msg.origin.model_dump() if msg.origin else None, msg.avoidance)
                     await ws.send_json({"kind": "control_ack", "action": "navigate",
                                         "robotId": msg.robotId, "ok": ok, "message": reason,
                                         "status": session.status_payload(client_id)})
                 elif msg.type == "teleop_acquire":
-                    ok, reason = session.guard.acquire(client_id)
+                    error = session.drive_error()
+                    ok, reason = (False, error) if error else session.guard.acquire(client_id)
                     await ws.send_text(
                         json.dumps(
                             {
